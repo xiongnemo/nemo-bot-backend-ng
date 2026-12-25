@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # ===========================
 _name = "Polymarket预测市场与聪明钱"
 _command = ["poly", "polymarket", "预测市场", "聪明钱", "赔率"]
+_require_space = True
 _man = """查询 Polymarket 去中心化预测市场事件、实时胜率赔率与巨鲸聪明钱持仓动向。
 用法:
   /poly <关键词>             - 搜索预测市场事件与盘口赔率（如 /poly S赛, /poly HLE, /poly 比特币 100k, /poly 美联储）

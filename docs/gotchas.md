@@ -20,6 +20,7 @@
   - **坑点描述**：当 Agent 在一步内并发调用多个工具（如同时查询两个币价），`AgentRunner` 会把结果作为多条 `role="tool"` 的消息追加。在将这些消息发给 Gemini 或 Anthropic (Claude) API 时，如果直接一对一翻译成独立的消息结构，会被直接拒绝（400 Bad Request）。
   - **避坑准则**：
     - **OpenAI**: 原生支持多条连续的 `role: tool` 消息，可以直接发。
+    - **OpenAI Responses API (`/v1/responses`)**: 工具定义须使用扁平结构（`{"type": "function", "name": ...}`，或直接传内置工具如 `{"type": "web_search"}`），工具回调使用 `function_call` / `function_call_output` 独立 item（非 `role: tool`），最大输出字段为 `max_output_tokens`。另外部分中转（如 AxonHub）在 `stream: true` 时，`response.completed` 里的 `output` 可能为空数组 `[]`，必须优先从 `response.output_item.done` / `response.output_text.annotation.added` 汇总完整条目与引用（已在 `nemollm/openai_responses_client.py` 中兜底处理）。
     - **Gemini**: 要求同回合的多个函数响应，必须合并在**单一**的 `user` 角色消息中，所有返回内容放入它的 `parts` 数组。
     - **Anthropic**: 强制要求全局历史消息严格遵循 `user -> assistant -> user` 的交替，坚决不能出现连续两个 `user`。因此连续的工具回调也必须合并在同一个 `user` 角色的 `content` 数组下，并且 type 为 `tool_result`。
   - **现状**：`nemollm/gemini_client.py` 和 `nemollm/anthropic_client.py` 已实现 Message Coalescing (消息合并) 逻辑，后续维护或接入新平台时请牢记此特性！

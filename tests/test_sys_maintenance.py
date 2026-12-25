@@ -54,6 +54,7 @@ class TestSystemControl(unittest.TestCase):
         self.assertTrue(self.sys_ctrl.is_agent_chat_enabled())
         self.assertTrue(self.sys_ctrl.is_tagging_enabled())
         self.assertTrue(self.sys_ctrl.is_jobs_enabled())
+        self.assertTrue(self.sys_ctrl.is_gatekeeper_enabled())
         self.assertEqual(self.sys_ctrl.get_maintenance_reason(), DEFAULT_MAINTENANCE_REASON)
         self.assertEqual(self.sys_ctrl.get_whitelist_groups(), [])
 
@@ -65,6 +66,7 @@ class TestSystemControl(unittest.TestCase):
         self.assertFalse(self.sys_ctrl.is_agent_chat_enabled())
         self.assertFalse(self.sys_ctrl.is_tagging_enabled())
         self.assertFalse(self.sys_ctrl.is_jobs_enabled())
+        self.assertFalse(self.sys_ctrl.is_gatekeeper_enabled())
         self.assertEqual(self.sys_ctrl.get_maintenance_reason(), custom_reason)
 
         # Disable maintenance mode -> restores all
@@ -73,6 +75,7 @@ class TestSystemControl(unittest.TestCase):
         self.assertTrue(self.sys_ctrl.is_agent_chat_enabled())
         self.assertTrue(self.sys_ctrl.is_tagging_enabled())
         self.assertTrue(self.sys_ctrl.is_jobs_enabled())
+        self.assertTrue(self.sys_ctrl.is_gatekeeper_enabled())
         # Reason is preserved
         self.assertEqual(self.sys_ctrl.get_maintenance_reason(), custom_reason)
 
@@ -83,6 +86,7 @@ class TestSystemControl(unittest.TestCase):
         self.assertTrue(self.sys_ctrl.is_agent_chat_enabled())
         self.assertFalse(self.sys_ctrl.is_tagging_enabled())
         self.assertTrue(self.sys_ctrl.is_jobs_enabled())
+        self.assertTrue(self.sys_ctrl.is_gatekeeper_enabled())
 
         # Disable chat
         self.sys_ctrl.set_component_switch("chat", False)
@@ -92,9 +96,15 @@ class TestSystemControl(unittest.TestCase):
         self.sys_ctrl.set_component_switch("jobs", False)
         self.assertFalse(self.sys_ctrl.is_jobs_enabled())
 
-        # Re-enable chat
+        # Disable gatekeeper
+        self.sys_ctrl.set_component_switch("gatekeeper", False)
+        self.assertFalse(self.sys_ctrl.is_gatekeeper_enabled())
+
+        # Re-enable chat & gatekeeper
         self.sys_ctrl.set_component_switch("chat", True)
         self.assertTrue(self.sys_ctrl.is_agent_chat_enabled())
+        self.sys_ctrl.set_component_switch("gatekeeper", True)
+        self.assertTrue(self.sys_ctrl.is_gatekeeper_enabled())
 
     def test_whitelist_management(self):
         self.assertFalse(self.sys_ctrl.is_group_whitelisted("903421726"))
@@ -200,6 +210,18 @@ class TestSysMaintenancePlugin(unittest.TestCase):
         bot_execute(msg_jobs_off, {})
         self.assertIn("后台定时任务已【关闭】", msg_jobs_off.outbox[0].text)
         self.assertFalse(self.sys_ctrl.is_jobs_enabled())
+
+        # Switch gatekeeper off
+        msg_gk_off = make_test_msg("switch", "gatekeeper off")
+        bot_execute(msg_gk_off, {})
+        self.assertIn("新闻门禁 (Gatekeeper) 已【关闭】", msg_gk_off.outbox[0].text)
+        self.assertFalse(self.sys_ctrl.is_gatekeeper_enabled())
+
+        # Switch gatekeeper on
+        msg_gk_on = make_test_msg("switch", "gatekeeper on")
+        bot_execute(msg_gk_on, {})
+        self.assertIn("新闻门禁 (Gatekeeper) 已【开启】", msg_gk_on.outbox[0].text)
+        self.assertTrue(self.sys_ctrl.is_gatekeeper_enabled())
 
         # Switch master off
         msg_all_off = make_test_msg("switch", "master off")
@@ -390,6 +412,15 @@ class TestSystemMaintenanceInterception(unittest.TestCase):
 
         # Agent runner SHOULD be called for whitelisted group
         mock_runner.run.assert_called_once()
+
+    @patch("nemollm.registry.get_client")
+    def test_compress_llm_skipped_when_jobs_disabled(self, mock_get_client):
+        from agent.compress_llm import call_cheap_model
+
+        self.sys_ctrl.set_component_switch("jobs", False)
+        res = call_cheap_model("sys", "user text")
+        self.assertIsNone(res)
+        mock_get_client.assert_not_called()
 
 
 if __name__ == "__main__":

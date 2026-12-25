@@ -15,6 +15,7 @@ def utc_to_local(utc_dt: datetime) -> datetime:
 
 
 _command = ["汇率"]
+_require_space = True
 _name = "汇率查询"
 _man = """汇率查询实用程序。
 用法: {0} <法币交易对> [数量]

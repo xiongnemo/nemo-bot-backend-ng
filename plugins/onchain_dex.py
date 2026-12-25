@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 # ===========================
 _name = "链上DEX与Alpha行情"
 _command = ["dex", "alpha", "链上", "土狗", "冲狗", "合约地址"]
+_require_space = True
 _man = """查询全网区块链 DEX 及 Web3 创新区实时代币行情与合约信息。
 用法:
   /dex <代币代码或合约地址CA> [链]

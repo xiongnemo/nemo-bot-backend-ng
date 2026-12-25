@@ -202,6 +202,28 @@ def register_all_jobs(engine):
         cron_expr="30 3 * * *"
     )
 
+    # Run every 30s: Paper Trading deterministic K-line sync (fills, TP/SL, liquidations).
+    # Intentionally NOT gated by LLM maintenance mode since it uses zero LLM calls.
+    engine.add_interval_job(
+        job_id="system:paper_trading_sync",
+        func=paper_trading_sync_job,
+        seconds=30,
+    )
+
+
+# ----------------------------------------------------------------------
+# 3b. Paper Trading Sync (Independent of LLM Maintenance Mode)
+# ----------------------------------------------------------------------
+def paper_trading_sync_job():
+    from runtime import context
+    svc = getattr(context, "paper_trading_service", None)
+    if svc is None:
+        return
+    try:
+        svc.sync_all_active()
+    except Exception:
+        logger.exception("[PaperTrade] Scheduled sync job failed")
+
 # ----------------------------------------------------------------------
 # 4. User Notification
 # ----------------------------------------------------------------------

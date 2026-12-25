@@ -51,7 +51,7 @@ class ToolDefinition:
     })
 
     def to_openai_tool(self) -> dict:
-        """Render as an OpenAI-style tool object."""
+        """Render as an OpenAI Chat Completions tool object."""
         return {
             "type": "function",
             "function": {
@@ -59,6 +59,15 @@ class ToolDefinition:
                 "description": self.description,
                 "parameters": self.parameters,
             },
+        }
+
+    def to_openai_responses_tool(self) -> dict:
+        """Render as a flat OpenAI Responses API function tool object."""
+        return {
+            "type": "function",
+            "name": self.name,
+            "description": self.description,
+            "parameters": self.parameters,
         }
 
 
@@ -116,6 +125,7 @@ class LLMResponse:
     raw: dict | None = None
     thinking: str | None = None  # Extended thinking / Gemini thought
     finish_reason: str = ""
+    citations: list[dict[str, str]] | None = None  # Web search / grounding citations
 
     @property
     def has_tool_calls(self) -> bool:

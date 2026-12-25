@@ -7,6 +7,7 @@ Decides between: command, agent, man, explain, management, or silent.
 from __future__ import annotations
 
 import logging
+import re
 from typing import List
 
 from core.types import IngestMessage, RouteResult
@@ -55,10 +56,25 @@ class Router:
         if hit:
             return RouteResult(mode="command", plugin=hit.plugin, args=hit.args)
 
-        # 3. Explicit Agent Triggers ("nemonemo", "@bot")
+        # 3. Explicit Agent Triggers ("nemonemo", "@nemo", "@bot")
         for pfx in self.trigger_prefixes:
-            if text.startswith(pfx):
-                query = text[len(pfx):].strip()
+            if not pfx:
+                continue
+            if pfx.startswith("@"):
+                # Match literal @mention anywhere with word/email boundaries
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_]){re.escape(pfx)}(?![A-Za-z0-9_.])",
+                    re.IGNORECASE,
+                )
+            else:
+                # Match wake words (e.g. "nemonemo") anywhere with ASCII word boundaries
+                # so adjacent Chinese text (e.g. "今天nemonemo帮我看下") still triggers.
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_]){re.escape(pfx)}(?![A-Za-z0-9_])",
+                    re.IGNORECASE,
+                )
+            if pattern.search(text):
+                query = re.sub(r"[ \t]{2,}", " ", pattern.sub("", text)).strip()
                 return RouteResult(mode="agent", query=query)
 
         if msg.ated:

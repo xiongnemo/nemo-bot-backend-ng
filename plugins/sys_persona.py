@@ -16,11 +16,15 @@ logger = logging.getLogger(__name__)
 # ===========================
 _name = "人格角色管理"
 _command = ["persona", "角色", "切换人格", "切换角色", "人设"]
-_man = "用法:\n/persona list - 查看所有角色及当前激活状态\n/persona switch <角色ID> - 切换当前会话角色\n/persona reset - 恢复当前会话为默认角色\n/persona reload - 热重载所有人格文件"
+_man = "用法:\n/persona list - 查看所有角色及当前激活状态\n/persona switch <角色ID> - 切换当前会话角色（仅管理员）\n/persona reset - 恢复当前会话为默认角色（仅管理员）\n/persona reload - 热重载所有人格文件（仅管理员）\n/persona global <角色ID> - 设置全局默认角色（仅管理员）"
 _enabled = True
 _main_process_only = True
 
-_tool_description = "查看或切换当前群聊/私聊的人格角色设定。支持查看角色清单、一键切换到指定角色、恢复默认角色或热重载角色库。"
+_tool_description = (
+    "查看或切换当前群聊/私聊的人格角色设定。支持查看角色清单、一键切换到指定角色、恢复默认角色或热重载角色库。"
+    "注意：除 'list' 外，'switch'/'reset'/'reload' 仅限管理员（superuser）发起，普通用户请求时会被拒绝，"
+    "请勿替普通用户代为切换人格。"
+)
 _parameters = {
     "type": "object",
     "properties": {
@@ -94,6 +98,20 @@ def bot_execute(message: Message, config: dict):
             persona_id = parts[0]
 
     reply_text = ""
+
+    # Permission gate: only superusers may modify persona state (switch/reset/reload/global).
+    # Viewing the list remains open to everyone.
+    if action in ("switch", "reset", "reload", "global"):
+        from config import is_superuser
+        if not is_superuser(message.frontend, message.context.user_id):
+            logger.info(
+                "[Persona] Non-superuser %s (%s) attempted persona action '%s' (target=%s). Denied.",
+                message.context.user_id, message.frontend, action, persona_id or "-",
+            )
+            reply_text = "401: nemo: 只有管理员才能切换、重置或重载人格。普通用户可使用 /persona list 查看角色列表。"
+            message.reply(reply_text)
+            return reply_text
+
     # Handle actions
     if action == "reload":
         count = persona_store.reload()
@@ -104,15 +122,11 @@ def bot_execute(message: Message, config: dict):
         reply_text = f"[Nemo] {msg_text}"
 
     elif action == "global":
-        from config import is_superuser
-        if not is_superuser(message.frontend, message.context.user_id):
-            reply_text = "401: nemo: 只有超级管理员才能设置全局默认人格。"
+        ok, msg_text = persona_store.set_global_default_persona(persona_id)
+        if not ok:
+            reply_text = f"404: nemo: {msg_text}"
         else:
-            ok, msg_text = persona_store.set_global_default_persona(persona_id)
-            if not ok:
-                reply_text = f"404: nemo: {msg_text}"
-            else:
-                reply_text = f"[Nemo] {msg_text}"
+            reply_text = f"[Nemo] {msg_text}"
 
     elif action == "switch":
         if not persona_id:

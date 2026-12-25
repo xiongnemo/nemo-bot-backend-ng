@@ -3,12 +3,14 @@ import traceback
 import json
 import logging
 import concurrent.futures
+from urllib.parse import urlparse
 from core.message import Message
 from utilities import generic_exception_handler
 
 logger = logging.getLogger(__name__)
 
 _command = ["ticker", "coin", "crypto", "币", "加密货币", "合约"]
+_require_space = True
 _name = "统一市场行情查询"
 _man = """查询加密资产及传统金融(TradFi)实时行情与合约多空情绪。
 用法: {0} <标的> [交易所/全网参数] [细分市场]
@@ -48,21 +50,40 @@ DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0'
 }
 
-def fetch_url(url, timeout=3.5):
+def _is_binance_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "binance.com" or host.endswith(".binance.com")
+
+
+def fetch_url(url, timeout=3.5, direct=False):
     try:
-        r = requests.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
+        if direct or _is_binance_url(url):
+            with requests.Session() as s:
+                s.trust_env = False
+                r = s.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
+        else:
+            r = requests.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
         if r.status_code == 200:
             return r.json()
+        if r.status_code in (403, 418, 429, 451):
+            logger.warning("fetch_url HTTP %s for %s: %s", r.status_code, url, r.text[:160])
     except Exception as e:
         logger.debug(f"fetch_url error for {url}: {e}")
     return None
 
-def fetch_post(url, json_data, timeout=3.5):
+def fetch_post(url, json_data, timeout=3.5, direct=False):
     try:
         headers = {'Content-Type': 'application/json', **DEFAULT_HEADERS}
-        r = requests.post(url, json=json_data, headers=headers, timeout=timeout)
+        if direct or _is_binance_url(url):
+            with requests.Session() as s:
+                s.trust_env = False
+                r = s.post(url, json=json_data, headers=headers, timeout=timeout)
+        else:
+            r = requests.post(url, json=json_data, headers=headers, timeout=timeout)
         if r.status_code == 200:
             return r.json()
+        if r.status_code in (403, 418, 429, 451):
+            logger.warning("fetch_post HTTP %s for %s: %s", r.status_code, url, r.text[:160])
     except Exception as e:
         logger.debug(f"fetch_post error for {url}: {e}")
     return None

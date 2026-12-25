@@ -67,6 +67,23 @@ class Database:
         if "enable_gatekeeper" not in columns:
             conn.execute("ALTER TABLE channels ADD COLUMN enable_gatekeeper INTEGER DEFAULT 1")
             
+        cur = conn.execute("PRAGMA table_info(subscriptions)")
+        columns = [row["name"] for row in cur.fetchall()]
+        if "blacklist_keywords" not in columns:
+            conn.execute("ALTER TABLE subscriptions ADD COLUMN blacklist_keywords TEXT DEFAULT ''")
+
+        # Paper trading: remember the originating chat message so fills / TP / SL / liquidations
+        # can be delivered as quoted replies to the exact message that created the order/position.
+        for table, new_cols in (
+            ("sim_orders", ("notify_message_id",)),
+            ("sim_positions", ("notify_message_id", "tp_message_id", "sl_message_id")),
+        ):
+            cur = conn.execute(f"PRAGMA table_info({table})")
+            existing = {row["name"] for row in cur.fetchall()}
+            for col in new_cols:
+                if col not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} TEXT DEFAULT ''")
+
         conn.commit()
         logger.info("Database migration complete: %s", self.db_path)
 
@@ -156,6 +173,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     channel_name TEXT NOT NULL,
     target_group TEXT NOT NULL,
     keywords     TEXT DEFAULT '',
+    blacklist_keywords TEXT DEFAULT '',
     FOREIGN KEY(channel_name) REFERENCES channels(name) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_sub_channel ON subscriptions(channel_name);
@@ -201,5 +219,101 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS idx_files_msg_id ON files(message_id);
 CREATE INDEX IF NOT EXISTS idx_files_scope ON files(frontend, group_id, user_id, created_at);
+
+-- ==========================================
+-- Paper Trading (Simulated Futures) Schema
+-- ==========================================
+
+CREATE TABLE IF NOT EXISTS sim_accounts (
+    user_id             TEXT PRIMARY KEY,
+    display_name        TEXT DEFAULT '',
+    default_margin_mode TEXT NOT NULL DEFAULT 'isolated',
+    balance_usdt        REAL NOT NULL DEFAULT 10000.0,
+    realized_pnl        REAL NOT NULL DEFAULT 0.0,
+    total_fees          REAL NOT NULL DEFAULT 0.0,
+    win_trades          INTEGER NOT NULL DEFAULT 0,
+    loss_trades         INTEGER NOT NULL DEFAULT 0,
+    liquidation_count   INTEGER NOT NULL DEFAULT 0,
+    plan_b_count        INTEGER NOT NULL DEFAULT 0,
+    created_at          REAL NOT NULL,
+    updated_at          REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sim_orders (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         TEXT NOT NULL,
+    exchange        TEXT NOT NULL DEFAULT 'gate',
+    symbol          TEXT NOT NULL,
+    side            TEXT NOT NULL,        -- 'long' | 'short'
+    margin_mode     TEXT NOT NULL DEFAULT 'isolated', -- 'isolated' | 'cross'
+    order_type      TEXT NOT NULL,        -- 'market' | 'limit'
+    price           REAL NOT NULL,
+    margin_usdt     REAL NOT NULL,
+    reserved_fee    REAL NOT NULL DEFAULT 0.0,
+    leverage        INTEGER NOT NULL,
+    tp_price        REAL,
+    sl_price        REAL,
+    status          TEXT NOT NULL DEFAULT 'OPEN', -- 'OPEN' | 'FILLED' | 'CANCELLED'
+    notify_frontend TEXT DEFAULT '',
+    notify_group_id TEXT DEFAULT '',
+    notify_message_id TEXT DEFAULT '',
+    created_at      REAL NOT NULL,
+    filled_at       REAL,
+    fill_price      REAL
+);
+CREATE INDEX IF NOT EXISTS idx_sim_orders_status ON sim_orders(status, exchange, symbol);
+CREATE INDEX IF NOT EXISTS idx_sim_orders_user   ON sim_orders(user_id, status);
+
+CREATE TABLE IF NOT EXISTS sim_positions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id         TEXT NOT NULL,
+    exchange        TEXT NOT NULL DEFAULT 'gate',
+    symbol          TEXT NOT NULL,
+    side            TEXT NOT NULL,        -- 'long' | 'short'
+    margin_mode     TEXT NOT NULL DEFAULT 'isolated', -- 'isolated' | 'cross'
+    qty             REAL NOT NULL,
+    entry_price     REAL NOT NULL,
+    leverage        INTEGER NOT NULL,
+    margin_usdt     REAL NOT NULL,
+    mmr             REAL NOT NULL DEFAULT 0.005,
+    liq_price       REAL NOT NULL,
+    tp_price        REAL,
+    sl_price        REAL,
+    notify_frontend TEXT DEFAULT '',
+    notify_group_id TEXT DEFAULT '',
+    notify_message_id TEXT DEFAULT '',
+    tp_message_id   TEXT DEFAULT '',
+    sl_message_id   TEXT DEFAULT '',
+    opened_at       REAL NOT NULL,
+    updated_at      REAL NOT NULL,
+    UNIQUE(user_id, exchange, symbol, side, margin_mode)
+);
+CREATE INDEX IF NOT EXISTS idx_sim_pos_market ON sim_positions(exchange, symbol);
+CREATE INDEX IF NOT EXISTS idx_sim_pos_user   ON sim_positions(user_id, margin_mode);
+
+CREATE TABLE IF NOT EXISTS sim_trades (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      TEXT NOT NULL,
+    exchange     TEXT NOT NULL,
+    symbol       TEXT NOT NULL,
+    side         TEXT NOT NULL,
+    margin_mode  TEXT NOT NULL DEFAULT 'isolated',
+    action       TEXT NOT NULL, -- 'OPEN' | 'ADD' | 'CLOSE' | 'TP' | 'SL' | 'LIQUIDATION' | 'PLAN_B'
+    qty          REAL NOT NULL DEFAULT 0.0,
+    price        REAL NOT NULL DEFAULT 0.0,
+    fee_usdt     REAL NOT NULL DEFAULT 0.0,
+    realized_pnl REAL NOT NULL DEFAULT 0.0,
+    note         TEXT DEFAULT '',
+    created_at   REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sim_trades_user ON sim_trades(user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS sim_symbol_cursors (
+    exchange        TEXT NOT NULL,
+    symbol          TEXT NOT NULL,
+    last_checked_ms INTEGER NOT NULL,
+    updated_at      REAL NOT NULL,
+    PRIMARY KEY (exchange, symbol)
+);
 """
 

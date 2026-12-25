@@ -62,6 +62,12 @@ class SystemControl:
             return False
         return bool(self._get("jobs_enabled", True))
 
+    def is_gatekeeper_enabled(self) -> bool:
+        """Whether news/feed AI Gatekeeper LLM evaluation is enabled."""
+        if not self.is_master_agent_enabled():
+            return False
+        return bool(self._get("gatekeeper_enabled", True))
+
     def is_group_whitelisted(self, group_id: str | int | None) -> bool:
         """Check if group_id is in maintenance exemption whitelist."""
         if not group_id:
@@ -117,7 +123,7 @@ class SystemControl:
     def set_maintenance_mode(self, enabled: bool, reason: str | None = None) -> None:
         """
         Turn whole maintenance mode on/off:
-        - When enabled (maintenance ON): all agent capabilities (chat, tagging, jobs) are suspended.
+        - When enabled (maintenance ON): all agent capabilities (chat, tagging, jobs, gatekeeper) are suspended.
         - When disabled (maintenance OFF): all restored to active (True).
         """
         if enabled:
@@ -125,6 +131,7 @@ class SystemControl:
             self._set("chat_enabled", False)
             self._set("tagging_enabled", False)
             self._set("jobs_enabled", False)
+            self._set("gatekeeper_enabled", False)
             if reason:
                 self.set_maintenance_reason(reason)
             logger.info(
@@ -136,6 +143,7 @@ class SystemControl:
             self._set("chat_enabled", True)
             self._set("tagging_enabled", True)
             self._set("jobs_enabled", True)
+            self._set("gatekeeper_enabled", True)
             logger.info("[SystemControl] Maintenance mode DISABLED (All agent features restored).")
 
     def set_component_switch(self, component: str, enabled: bool) -> bool:
@@ -157,6 +165,10 @@ class SystemControl:
             self._set("jobs_enabled", enabled)
             logger.info("[SystemControl] Scheduled jobs switch set to %s", enabled)
             return True
+        elif comp in ("gatekeeper", "gk", "feed", "news", "新闻", "门禁"):
+            self._set("gatekeeper_enabled", enabled)
+            logger.info("[SystemControl] Gatekeeper switch set to %s", enabled)
+            return True
         return False
 
     def get_status(self) -> dict:
@@ -166,6 +178,7 @@ class SystemControl:
             "chat": self.is_agent_chat_enabled(),
             "tagging": self.is_tagging_enabled(),
             "jobs": self.is_jobs_enabled(),
+            "gatekeeper": self.is_gatekeeper_enabled(),
             "reason": self.get_maintenance_reason(),
             "whitelist_groups": self.get_whitelist_groups(),
         }

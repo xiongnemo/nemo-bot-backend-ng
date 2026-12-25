@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 _name = "加密货币趋势与Vegas多级别分析"
 _command = ["vegas", "trend", "crypto_trend", "画线", "隧道", "画线设置", "trend_set", "trend_config"]
+_require_space = True
 _man = """查询加密资产走势图表、Vegas 隧道、经典均线（EMA/MA）与动态支撑/阻力位，支持个性化配置看盘习惯。
 用法:
   1. 行情与画线:
@@ -225,6 +226,15 @@ def parse_indicator_spec(tokens: list[str]) -> tuple[dict | None, list[str]]:
         "has_boll": has_boll,
         "lines": unique_lines[:8],
     }, remaining
+
+
+def format_ma_label(key: str) -> str:
+    """Format technical indicator column keys like EMA_20, SMA_200 to clean labels like EMA20, MA200."""
+    if key.startswith("SMA_"):
+        return f"MA{key[4:]}"
+    if key.startswith("EMA_"):
+        return f"EMA{key[4:]}"
+    return key.replace("_", "")
 
 
 def format_indicator_name(spec: dict) -> str:
@@ -475,19 +485,25 @@ def parse_trend_args(args_str: str, is_agent: bool, user_pref: dict | None = Non
 # -------------------------------------------------------------
 
 def fetch_binance_klines(symbol: str, interval: str = "1d", limit: int = 300) -> tuple[pd.DataFrame, str]:
-    """Fetch raw K-lines from Binance (Futures first, fallback to Spot)."""
+    """Fetch raw K-lines from Binance (Futures first, fallback to Spot), bypassing system proxy."""
     base = symbol.upper().replace("USDT", "").replace("USD", "").replace("_", "").replace("-", "")
     pair = f"{base}USDT"
     source = "Binance 合约"
-    url = f"https://fapi.binance.com/fapi/v1/klines?symbol={pair}&interval={interval}&limit={limit}"
-    r = requests.get(url, headers=DEFAULT_HEADERS, timeout=6)
-    data = r.json() if r.status_code == 200 and isinstance(r.json(), list) else []
-
-    if not data:
-        url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval={interval}&limit={limit}"
-        r = requests.get(url, headers=DEFAULT_HEADERS, timeout=6)
-        source = "Binance 现货"
+    with requests.Session() as s:
+        s.trust_env = False
+        url = f"https://fapi.binance.com/fapi/v1/klines?symbol={pair}&interval={interval}&limit={limit}"
+        r = s.get(url, headers=DEFAULT_HEADERS, timeout=6)
+        if r.status_code in (403, 418, 429, 451):
+            logger.warning("Binance futures klines HTTP %s for %s: %s", r.status_code, pair, r.text[:160])
         data = r.json() if r.status_code == 200 and isinstance(r.json(), list) else []
+
+        if not data:
+            url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval={interval}&limit={limit}"
+            r = s.get(url, headers=DEFAULT_HEADERS, timeout=6)
+            if r.status_code in (403, 418, 429, 451):
+                logger.warning("Binance spot klines HTTP %s for %s: %s", r.status_code, pair, r.text[:160])
+            source = "Binance 现货"
+            data = r.json() if r.status_code == 200 and isinstance(r.json(), list) else []
 
     if not data:
         raise ValueError(f"Binance 无可用数据: {pair}")
@@ -831,7 +847,7 @@ def format_human_compact_text(symbol: str, intervals: list[str], tf_data_dict: d
                 f"• 指标: RSI {info['rsi']:.1f} ({info['rsi_desc']}) | MACD {info['macd_desc']}"
             )
         else:
-            mas_str = " | ".join(f"{k}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:4]) or "均线已计算"
+            mas_str = " | ".join(f"{format_ma_label(k)}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:4]) or "均线已计算"
             return (
                 f"【{symbol} ({iv.upper()}) 均线分析】现价: {current_price:,.2f} USDT ({source_label})\n"
                 f"• 状态: {info['status_short']}\n"
@@ -855,7 +871,7 @@ def format_human_compact_text(symbol: str, intervals: list[str], tf_data_dict: d
                 f"• {iv.upper()}: {info['status_short']} | 隧道({info['key_type']}): {info['tunnel_bot']:,.2f} ~ {info['tunnel_top']:,.2f} ({dist_str}) | RSI {info['rsi']:.1f}{sig_str}"
             )
         else:
-            mas_str = " | ".join(f"{k}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:3])
+            mas_str = " | ".join(f"{format_ma_label(k)}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:3])
             lines.append(
                 f"• {iv.upper()}: {info['status_short']} | {mas_str} | RSI {info['rsi']:.1f}"
             )
@@ -894,7 +910,7 @@ def format_agent_detailed_text(symbol: str, tf_data_dict: dict, source_label: st
                 lines.append(f"  • 状态: {info['status_short']}{sig_str} | EMA12: {info['ema12']:,.2f}")
                 lines.append(f"  • Vegas 隧道({info['key_type']}): {info['tunnel_bot']:,.2f} ~ {info['tunnel_top']:,.2f} (距{info['key_type']}: {dist_str})")
             else:
-                mas_str = " | ".join(f"{k}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:4])
+                mas_str = " | ".join(f"{format_ma_label(k)}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:4])
                 lines.append(f"  • 状态: {info['status_short']} | 均线: {mas_str}")
             lines.append(f"  • 指标: RSI {info['rsi']:.1f} ({info['rsi_desc']}) | MACD {info['macd_desc']}")
         lines.append("")

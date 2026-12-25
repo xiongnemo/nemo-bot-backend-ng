@@ -5,6 +5,7 @@ from variables.headers import Headers
 from utilities import generic_exception_handler
 
 _command = ["sina", "新浪", "股票"]
+_require_space = True
 _name = "新浪股票"
 _man = """新浪股票查询实用程序。https://finance.sina.com.cn
 支持 A 股、美股、港股、ETF

@@ -6,6 +6,7 @@ from core.message import Message
 from utilities import generic_exception_handler
 
 _command = ["exa", "搜索", "exa搜索"]
+_require_space = True
 _name = "Exa智能搜索"
 _man = """使用 Exa.ai MCP 进行语义智能搜索。
 用法: {0} <搜索词>

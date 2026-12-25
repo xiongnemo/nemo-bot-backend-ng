@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import json
 import time
+import re
 from typing import Any
 from threading import Thread
 
@@ -49,6 +50,49 @@ class FeedService:
             "每日总结"
         )
         return any(marker in title for marker in digest_markers)
+
+    @staticmethod
+    def _match_keyword(pattern: str, text: str) -> bool:
+        r"""Check if a whitelist/blacklist keyword pattern matches inside text.
+
+        Supports:
+        - Global match: '*', 'all', '全部', '所有' (matches any text)
+        - Substring match with wildcards:
+          '*' matches 0-100 arbitrary characters ([\s\S]{0,100}?)
+          '?' matches 1 arbitrary character ([\s\S])
+          e.g. '技术*Pro' matches '技术刘Pro', '技术面分析Pro'
+        - Plain substring match: if no wildcards, checks `pattern in text`.
+        """
+        p = pattern.strip().lower()
+        if not p:
+            return False
+        if p in ("*", "all", "全部", "所有"):
+            return True
+
+        text_lower = text.lower()
+        # Fast path: exact literal substring match
+        if p in text_lower:
+            return True
+
+        # Wildcard matching
+        if "*" in p or "?" in p:
+            # Collapse multiple consecutive asterisks e.g. '***' -> '*'
+            p_collapsed = re.sub(r"\*+", "*", p)
+            regex_parts = []
+            for char in p_collapsed:
+                if char == "*":
+                    regex_parts.append(r"[\s\S]{0,100}?")
+                elif char == "?":
+                    regex_parts.append(r"[\s\S]")
+                else:
+                    regex_parts.append(re.escape(char))
+            pattern_regex = "".join(regex_parts)
+            try:
+                return bool(re.search(pattern_regex, text_lower))
+            except re.error:
+                return False
+
+        return False
 
     def __init__(self, db: Database, sender: Sender):
         self.db = db
@@ -116,7 +160,12 @@ class FeedService:
             enable_gk = 0
 
         # 2. Find subscriptions for this channel
-        cur = conn.execute("SELECT target_group, keywords FROM subscriptions WHERE channel_name = ?", (channel_name,))
+        cur = conn.execute("PRAGMA table_info(subscriptions)")
+        sub_cols = {row["name"] for row in cur.fetchall()}
+        if "blacklist_keywords" in sub_cols:
+            cur = conn.execute("SELECT target_group, keywords, blacklist_keywords FROM subscriptions WHERE channel_name = ?", (channel_name,))
+        else:
+            cur = conn.execute("SELECT target_group, keywords FROM subscriptions WHERE channel_name = ?", (channel_name,))
         subs = cur.fetchall()
 
         # If no one subscribes, we still save it, but don't do any processing.
@@ -124,18 +173,29 @@ class FeedService:
         for sub in subs:
             target_group = sub["target_group"]
             keywords_str = sub["keywords"]
+            blacklist_str = sub["blacklist_keywords"] if "blacklist_keywords" in sub.keys() else ""
             
             if not keywords_str:
                 continue
                 
-            # Basic keyword matching
-            keywords = [k.strip().lower() for k in keywords_str.split(",") if k.strip()]
-            full_text = f"{title}\n{content}".lower()
+            # Keyword matching (Whitelist with wildcard support)
+            keywords = [k.strip() for k in keywords_str.split(",") if k.strip()]
+            full_text = f"{title}\n{content}"
             
-            matched_keywords = [k for k in keywords if k in ("*", "all", "全部", "所有") or k in full_text]
+            matched_keywords = [k for k in keywords if self._match_keyword(k, full_text)]
             if matched_keywords:
-                import logging
-                logging.getLogger(__name__).info(f"Feed '{title}' matched keywords: {matched_keywords} for group {target_group}")
+                # Blacklist filtering (with wildcard support): if any blacklist pattern matches, reject the feed for this group
+                if blacklist_str:
+                    blacklist = [b.strip() for b in blacklist_str.split(",") if b.strip()]
+                    hit_blacklist = [b for b in blacklist if self._match_keyword(b, full_text)]
+                    if hit_blacklist:
+                        logger.info(
+                            "Feed '%s' matched whitelist %s but rejected by blacklist: %s for group %s",
+                            title, matched_keywords, hit_blacklist, target_group
+                        )
+                        continue
+
+                logger.info(f"Feed '{title}' matched keywords: {matched_keywords} for group {target_group}")
                 matched_subs.append(target_group)
 
         # 3. If we have matches, invoke Gatekeeper or direct broadcast asynchronously
@@ -160,6 +220,25 @@ class FeedService:
         if matched_subs:
             # Deduplicate target groups to avoid sending multiple identical messages
             unique_subs = list(set(matched_subs))
+            # Check if Gatekeeper & broadcast are suspended during system maintenance
+            from runtime import context
+            sys_ctrl = getattr(context, "system_control", None)
+            if sys_ctrl:
+                is_gk_enabled = getattr(sys_ctrl, "is_gatekeeper_enabled", None)
+                if callable(is_gk_enabled):
+                    if not is_gk_enabled():
+                        logger.info(
+                            "[FeedService] Gatekeeper & feed broadcast skipped for feed '%s' (channel %s) - disabled by system_control / maintenance.",
+                            title, channel_name
+                        )
+                        return True, "Feed accepted and saved (broadcast/gatekeeper suspended by maintenance).", 200
+                elif hasattr(sys_ctrl, "is_master_agent_enabled") and not sys_ctrl.is_master_agent_enabled():
+                    logger.info(
+                        "[FeedService] Gatekeeper & feed broadcast skipped for feed '%s' (channel %s) - master agent disabled by maintenance.",
+                        title, channel_name
+                    )
+                    return True, "Feed accepted and saved (broadcast/gatekeeper suspended by maintenance).", 200
+
             if enable_gk == 0:
                 # Direct broadcast: bypass Gatekeeper
                 conn.execute("UPDATE feeds SET is_duplicate = 0, meta_score = 100 WHERE id = ?", (feed_id,))
@@ -187,6 +266,23 @@ class FeedService:
     def _run_gatekeeper(self, feed_id: int, channel_name: str, title: str, content: str, target_groups: list[str]):
         """Runs the LLM gatekeeper and forwards to matched groups if valuable."""
         try:
+            from runtime import context
+            sys_ctrl = getattr(context, "system_control", None)
+            if sys_ctrl:
+                is_gk_enabled = getattr(sys_ctrl, "is_gatekeeper_enabled", None)
+                if callable(is_gk_enabled) and not is_gk_enabled():
+                    logger.info(
+                        "[Gatekeeper] Skipped evaluation for feed %d (%s) (disabled by system_control / maintenance).",
+                        feed_id, title
+                    )
+                    return
+                elif hasattr(sys_ctrl, "is_master_agent_enabled") and not sys_ctrl.is_master_agent_enabled():
+                    logger.info(
+                        "[Gatekeeper] Skipped evaluation for feed %d (%s) (master agent disabled by maintenance).",
+                        feed_id, title
+                    )
+                    return
+
             gatekeeper_models = app_config.get_gatekeeper_model()
             if not gatekeeper_models:
                 logger.warning("No gatekeeper_model configured. Skipping LLM eval.")
@@ -205,12 +301,25 @@ class FeedService:
 
             # Context 3: Audience Subscriptions
             group_ph = ','.join(['?'] * len(target_groups))
-            cur = conn.execute(
-                f"SELECT target_group, keywords FROM subscriptions WHERE channel_name = ? AND target_group IN ({group_ph})",
-                [channel_name] + target_groups
-            )
+            cur = conn.execute("PRAGMA table_info(subscriptions)")
+            gk_sub_cols = {row["name"] for row in cur.fetchall()}
+            if "blacklist_keywords" in gk_sub_cols:
+                cur = conn.execute(
+                    f"SELECT target_group, keywords, blacklist_keywords FROM subscriptions WHERE channel_name = ? AND target_group IN ({group_ph})",
+                    [channel_name] + target_groups
+                )
+            else:
+                cur = conn.execute(
+                    f"SELECT target_group, keywords FROM subscriptions WHERE channel_name = ? AND target_group IN ({group_ph})",
+                    [channel_name] + target_groups
+                )
             subs = cur.fetchall()
-            subs_text = "\n".join([f"- 受众 {row['target_group']}: 关注关键词 [{row['keywords']}]" for row in subs]) if subs else "No specific keywords."
+            subs_lines = []
+            for row in subs:
+                bl = row['blacklist_keywords'] if ('blacklist_keywords' in row.keys() and row['blacklist_keywords']) else ""
+                bl_text = f"，屏蔽黑名单 [{bl}]" if bl else ""
+                subs_lines.append(f"- 受众 {row['target_group']}: 关注白名单 [{row['keywords']}]{bl_text}")
+            subs_text = "\n".join(subs_lines) if subs_lines else "No specific keywords."
 
             # Context 4: Recent Chat History
             cur = conn.execute(

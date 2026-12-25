@@ -4,6 +4,7 @@ from core.message import Message
 from utilities import generic_exception_handler
 
 _command = ["yahoo", "雅虎", "美股"]
+_require_space = True
 _name = "雅虎财经"
 _man = """使用雅虎财经查询全球股票行情。
 支持全球市场（美股、港股、A股、加密货币等）。

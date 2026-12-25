@@ -241,6 +241,7 @@ from core.message import Message
 from utilities import generic_exception_handler
 
 _command = ["unionpay_card_fx", "银联卡汇率", "银联汇率", "银联", "upfx", "ylfx"]
+_require_space = True
 _name = "银联卡汇率"
 _enabled = True
 _man = """本系统中显示的汇率来源于银联系统。银联系统中的汇率，是依据多个渠道和市场化原则取得的基础汇率，不包括发卡行额外收取的任何费用以及四舍五入等因素的影响（如有）。

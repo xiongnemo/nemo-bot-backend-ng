@@ -1149,12 +1149,13 @@ def delete_channel_executor(args: dict, msg: Message, sender: Sender = None) -> 
 
 SUBSCRIBE_CHANNEL_DEF = ToolDefinition(
     name="subscribe_channel",
-    description="让当前群聊订阅某个资讯频道，并设置关注的关键词。命中关键词的新闻将会被推送到当前群聊。",
+    description="让当前群聊订阅某个资讯频道，并设置关注关键词（白名单），可选设置过滤词（黑名单）。命中白名单且不包含黑名单的新闻将会被推送到当前群聊。支持通配符（* 匹配任意多个字符，? 匹配单个字符，如 '技术*Pro'）。",
     parameters={
         "type": "object",
         "properties": {
             "channel_name": {"type": "string", "description": "要订阅的频道名称。如果需要订阅所有频道，请传入 'all'。"},
-            "keywords": {"type": "string", "description": "关键词列表，多个用逗号分隔。只有命中关键词的新闻才会推送。"}
+            "keywords": {"type": "string", "description": "关注关键词列表（白名单），多个用逗号分隔。只有命中关键词的新闻才会推送。支持传入 'all' 或 '*' 接收全部，支持通配符（如 '黄金*突破'）。"},
+            "blacklist_keywords": {"type": "string", "description": "可选。黑名单过滤词列表，多个用逗号分隔。即使命中了白名单，只要内容包含黑名单词汇也会被过滤丢弃。支持通配符（如 '技术*Pro'）。"}
         },
         "required": ["channel_name", "keywords"]
     }
@@ -1163,6 +1164,11 @@ SUBSCRIBE_CHANNEL_DEF = ToolDefinition(
 def subscribe_channel_executor(args: dict, msg: Message, sender: Sender = None) -> dict:
     channel_name = args.get("channel_name")
     keywords = args.get("keywords")
+    blacklist_keywords = args.get("blacklist_keywords", "")
+    if blacklist_keywords is None:
+        blacklist_keywords = ""
+    blacklist_keywords = blacklist_keywords.strip()
+
     if not channel_name or not keywords:
         return {"error": "Missing parameters"}
         
@@ -1179,11 +1185,12 @@ def subscribe_channel_executor(args: dict, msg: Message, sender: Sender = None) 
             for ch in channels:
                 conn.execute("DELETE FROM subscriptions WHERE channel_name = ? AND target_group = ?", (ch, target_group))
                 conn.execute(
-                    "INSERT INTO subscriptions (channel_name, target_group, keywords) VALUES (?, ?, ?)",
-                    (ch, target_group, keywords)
+                    "INSERT INTO subscriptions (channel_name, target_group, keywords, blacklist_keywords) VALUES (?, ?, ?, ?)",
+                    (ch, target_group, keywords, blacklist_keywords)
                 )
             conn.commit()
-            return {"result": f"成功在所有 {len(channels)} 个频道上更新了订阅关键词: {keywords}"}
+            extra = f"，黑名单过滤词: [{blacklist_keywords}]" if blacklist_keywords else ""
+            return {"result": f"成功在所有 {len(channels)} 个频道上更新了订阅关注关键词: [{keywords}]{extra}"}
         else:
             # Check single channel
             cur = conn.execute("SELECT id FROM channels WHERE name = ?", (channel_name,))
@@ -1192,11 +1199,12 @@ def subscribe_channel_executor(args: dict, msg: Message, sender: Sender = None) 
                 
             conn.execute("DELETE FROM subscriptions WHERE channel_name = ? AND target_group = ?", (channel_name, target_group))
             conn.execute(
-                "INSERT INTO subscriptions (channel_name, target_group, keywords) VALUES (?, ?, ?)",
-                (channel_name, target_group, keywords)
+                "INSERT INTO subscriptions (channel_name, target_group, keywords, blacklist_keywords) VALUES (?, ?, ?, ?)",
+                (channel_name, target_group, keywords, blacklist_keywords)
             )
             conn.commit()
-            return {"result": f"成功订阅(并覆盖)频道 {channel_name}，当前关键词: {keywords}"}
+            extra = f"，黑名单过滤词: [{blacklist_keywords}]" if blacklist_keywords else ""
+            return {"result": f"成功订阅(并覆盖)频道 {channel_name}，当前关注关键词: [{keywords}]{extra}"}
     except Exception as e:
         return {"error": str(e)}
 
@@ -1241,9 +1249,56 @@ def unsubscribe_channel_executor(args: dict, msg: Message, sender: Sender = None
         return {"error": str(e)}
 
 
+SET_SUBSCRIPTION_BLACKLIST_DEF = ToolDefinition(
+    name="set_subscription_blacklist",
+    description="设置或修改当前群聊/私聊已订阅频道的黑名单过滤词。包含黑名单词汇的新闻会被直接过滤拦截，不予推送给当前群聊。支持通配符（* 匹配任意多个字符，? 匹配单个字符，如 '技术*Pro'）。",
+    parameters={
+        "type": "object",
+        "properties": {
+            "channel_name": {"type": "string", "description": "要设置黑名单的频道名称。如果要对当前群聊所有已订阅频道统一设置，请传入 'all'。"},
+            "blacklist_keywords": {"type": "string", "description": "黑名单关键词列表，多个用逗号分隔。支持通配符（如 '技术*Pro'）。传入 'clear' 或空字符串可清空黑名单。"}
+        },
+        "required": ["channel_name", "blacklist_keywords"]
+    }
+)
+
+def set_subscription_blacklist_executor(args: dict, msg: Message, sender: Sender = None) -> dict:
+    channel_name = args.get("channel_name")
+    blacklist_keywords = args.get("blacklist_keywords", "")
+    if not channel_name or blacklist_keywords is None:
+        return {"error": "缺少必要参数: channel_name 或 blacklist_keywords"}
+        
+    if str(blacklist_keywords).strip().lower() in ("clear", "none", "清空", "清除"):
+        blacklist_keywords = ""
+    else:
+        blacklist_keywords = str(blacklist_keywords).strip()
+
+    target_group = f"{msg.frontend}:{msg.context.group_id}" if msg.context.group_id else f"{msg.frontend}:{msg.context.user_id}"
+
+    try:
+        from runtime import context
+        conn = context.db.get_conn()
+        if channel_name.lower() == "all":
+            cur = conn.execute("SELECT id FROM subscriptions WHERE target_group = ?", (target_group,))
+            if not cur.fetchall():
+                return {"error": "当前群聊尚未订阅任何频道，请先订阅频道。"}
+            conn.execute("UPDATE subscriptions SET blacklist_keywords = ? WHERE target_group = ?", (blacklist_keywords, target_group))
+            conn.commit()
+            return {"result": f"已成功为所有已订阅频道更新黑名单过滤词: [{blacklist_keywords}]" if blacklist_keywords else "已成功清空所有已订阅频道的黑名单过滤词。"}
+        else:
+            cur = conn.execute("SELECT id FROM subscriptions WHERE channel_name = ? AND target_group = ?", (channel_name, target_group))
+            if not cur.fetchone():
+                return {"error": f"当前群聊尚未订阅频道 {channel_name}，无法设置黑名单。请先订阅该频道。"}
+            conn.execute("UPDATE subscriptions SET blacklist_keywords = ? WHERE channel_name = ? AND target_group = ?", (blacklist_keywords, channel_name, target_group))
+            conn.commit()
+            return {"result": f"已成功为频道 {channel_name} 更新黑名单过滤词: [{blacklist_keywords}]" if blacklist_keywords else f"已成功清空频道 {channel_name} 的黑名单过滤词。"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
 LIST_MY_SUBSCRIPTIONS_DEF = ToolDefinition(
     name="list_my_subscriptions",
-    description="查询当前群聊或私聊已经订阅的所有资讯频道及其关注的关键词。",
+    description="查询当前群聊或私聊已经订阅的所有资讯频道及其关注关键词（白名单）与过滤词（黑名单）。",
     parameters={"type": "object", "properties": {}}
 )
 
@@ -1253,7 +1308,7 @@ def list_my_subscriptions_executor(args: dict, msg: Message, sender: Sender = No
     try:
         from runtime import context
         conn = context.db.get_conn()
-        cur = conn.execute("SELECT channel_name, keywords FROM subscriptions WHERE target_group = ?", (target_group,))
+        cur = conn.execute("SELECT channel_name, keywords, blacklist_keywords FROM subscriptions WHERE target_group = ?", (target_group,))
         rows = cur.fetchall()
         
         if not rows:
@@ -1261,7 +1316,8 @@ def list_my_subscriptions_executor(args: dict, msg: Message, sender: Sender = No
             
         result = "当前群聊/私聊的订阅列表如下：\n"
         for r in rows:
-            result += f"- 频道 [{r['channel_name']}], 关注关键词: {r['keywords']}\n"
+            bl = r['blacklist_keywords'] if ('blacklist_keywords' in r.keys() and r['blacklist_keywords']) else "无"
+            result += f"- 频道 [{r['channel_name']}], 白名单关键词: [{r['keywords']}], 黑名单过滤词: [{bl}]\n"
         return {"result": result.strip()}
     except Exception as e:
         return {"error": str(e)}
@@ -1394,6 +1450,7 @@ def register_builtin_tools(registry, message_store: MessageStore, state_store: S
     registry.register_builtin(MERGE_CHANNELS_DEF, merge_channels_executor)
     registry.register_builtin(SUBSCRIBE_CHANNEL_DEF, subscribe_channel_executor)
     registry.register_builtin(UNSUBSCRIBE_CHANNEL_DEF, unsubscribe_channel_executor)
+    registry.register_builtin(SET_SUBSCRIPTION_BLACKLIST_DEF, set_subscription_blacklist_executor)
     registry.register_builtin(LIST_MY_SUBSCRIPTIONS_DEF, list_my_subscriptions_executor)
     registry.register_builtin(SEARCH_FEEDS_DEF, search_feeds_executor)
     registry.register_builtin(GET_FEED_BY_ID_DEF, get_feed_by_id_executor)

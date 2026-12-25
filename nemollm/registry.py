@@ -54,6 +54,7 @@ class ModelRegistry:
                     api_key=p_data.get("api_key", ""),
                     timeout=timeout,
                     default_temperature=temp,
+                    default_stream=bool(p_data.get("stream", False)),
                 )
             elif ptype == "anthropic":
                 self.providers[name] = AnthropicClient(

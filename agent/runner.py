@@ -121,6 +121,7 @@ class AgentRunner:
         """
         from config import get_platform
         # Resolve cross-platform user identity
+        raw_uid = str(message.context.user_id or "")
         platform = get_platform(message.frontend)
         link_key = f"{platform}:{message.context.user_id}"
         primary_uid = self.state_store.get("user_link", "global", link_key, default=message.context.user_id)
@@ -272,12 +273,53 @@ class AgentRunner:
             if file_items:
                 files_str = "\n\n【消息附带或关联的文件列表】:\n" + "\n".join(file_items)
 
+        # Bare @mention / wake-word in a group with empty text: pull the speaker's
+        # immediately preceding message(s) (within 3 min) directly into the user turn.
+        effective_query = query
+        if gid and not (query or "").strip() and not reply_ctx and not all_imgs and not current_files:
+            try:
+                import time as _time
+                from runtime import context as rt_context
+                mstore = getattr(rt_context, "msg_store", None)
+                if mstore is not None:
+                    now_ts = _time.time()
+                    recent = mstore.get_by_time_range(
+                        start_time=now_ts - 180.0,
+                        end_time=now_ts,
+                        group_id=gid,
+                        limit=15,
+                        order="DESC",
+                    )
+                    cur_mid = str(message.context.message_id or "")
+                    same_user_msgs = []
+                    for r in recent:
+                        rmid = str(r.get("message_id") or "")
+                        if cur_mid and rmid == cur_mid:
+                            continue
+                        if str(r.get("user_id") or "") not in (raw_uid, str(uid)):
+                            continue
+                        rtxt = (r.get("text") or "").strip()
+                        if not rtxt:
+                            continue
+                        ts_s = _time.strftime("%H:%M:%S", _time.localtime(float(r.get("timestamp") or now_ts)))
+                        same_user_msgs.append(f"- [{ts_s}] {rtxt}")
+                        if len(same_user_msgs) >= 3:
+                            break
+                    if same_user_msgs:
+                        same_user_msgs.reverse()
+                        effective_query = (
+                            "（用户单独 @ 了你未附带文字，大概率是补充唤醒以回应其刚刚在群内发出的以下内容，请直接衔接处理）：\n"
+                            + "\n".join(same_user_msgs)
+                        )
+            except Exception:
+                logger.exception("Failed to load recent messages for bare @mention")
+
         # Append new user message with speaker injection if in group
         if gid:
             group_info = f" (Group: {message.context.group_name})" if getattr(message.context, "group_name", "") else ""
-            formatted_query = f"[{message.context.user_name} (ID: {uid}){group_info}]:\n{query}{reply_ctx}{img_str}{files_str}"
+            formatted_query = f"[{message.context.user_name} (ID: {uid}){group_info}]:\n{effective_query}{reply_ctx}{img_str}{files_str}"
         else:
-            formatted_query = f"{query}{reply_ctx}{img_str}{files_str}"
+            formatted_query = f"{effective_query}{reply_ctx}{img_str}{files_str}"
             
         messages.append(ChatMessage(role="user", content=formatted_query))
         

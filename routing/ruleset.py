@@ -24,10 +24,13 @@ class Ruleset:
     def __init__(self):
         self.rules: list = []
 
-    def add_exact(self, cmd: str, plugin: str, case_sensitive: bool = False):
+    def add_exact(self, cmd: str, plugin: str, case_sensitive: bool = False, slash_only: bool = False):
         def _match(msg: IngestMessage) -> RuleMatch | None:
             text = msg.full_text.strip()
-            clean_text = text[1:].strip() if text.startswith(("/", "／")) else text
+            has_slash = text.startswith(("/", "／"))
+            if slash_only and not has_slash:
+                return None
+            clean_text = text[1:].strip() if has_slash else text
             is_match = (clean_text == cmd) if case_sensitive else (clean_text.lower() == cmd.lower())
             if is_match:
                 return RuleMatch(plugin, "")
@@ -100,12 +103,18 @@ class Ruleset:
                 logger.error("FATAL: Plugin '%s' is missing required attributes: %s. Exiting.", module_name, missing)
                 sys.exit(1)
 
+            # Skip disabled plugins
+            if not getattr(mod, "_enabled", True):
+                logger.info("Plugin '%s' is disabled (_enabled is falsey). Skipping routing rule registration.", module_name)
+                continue
+
             cmds = getattr(mod, "_command")
             if not cmds:
                 logger.warning("Plugin '%s' has an empty _command list. It cannot be triggered via command mode.", module_name)
                 continue
 
             exact_only = bool(getattr(mod, "_exact", False) or getattr(mod, "_exact_only", False))
+            require_space = bool(getattr(mod, "_require_space", False))
 
             if isinstance(cmds, list):
                 for cmd in cmds:
@@ -116,11 +125,16 @@ class Ruleset:
 
                     if exact_only:
                         self.add_exact(cmd, module_name, case_sensitive=False)
-                    else:
-                        # Add rule with space first (so it strips the space from args)
+                    elif require_space:
+                        # Require a space after the command (e.g. "股票 茅台", "汇率 JPY", "画线 BTC")
+                        # unless explicitly invoked with a leading slash (e.g. "/汇率").
                         self.add_prefix(f"{cmd} ", module_name, strip=True)
-                        # Fallback rule without space
-                        self.add_prefix(cmd, module_name, strip=False)
+                        self.add_exact(cmd, module_name, case_sensitive=False, slash_only=True)
+                    else:
+                        # Trigger on "cmd <args>" (with space) OR exact match "cmd" (no args).
+                        # Prevents natural-language prefix false positives like "天气真好" or "角色扮演".
+                        self.add_prefix(f"{cmd} ", module_name, strip=True)
+                        self.add_exact(cmd, module_name, case_sensitive=False)
 
         logger.info("Loaded %d routing rules", len(self.rules))
 

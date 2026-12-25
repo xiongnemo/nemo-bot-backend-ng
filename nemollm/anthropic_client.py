@@ -22,7 +22,7 @@ class AnthropicClient(BaseLLMClient):
         model: str,
         messages: list[ChatMessage],
         system: str = "",
-        tools: list[ToolDefinition] | None = None,
+        tools: list[ToolDefinition | dict[str, Any]] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         **kwargs,
@@ -30,6 +30,7 @@ class AnthropicClient(BaseLLMClient):
         # 0. Parse model & thinking effort
         clean_model, effort = parse_model_and_effort(model)
         effort = kwargs.pop("reasoning_effort", kwargs.pop("thinking_effort", effort))
+        extra_tools = kwargs.pop("extra_tools", None)
 
         # 1. Translate messages
         wire_messages: list[dict[str, Any]] = []
@@ -83,16 +84,30 @@ class AnthropicClient(BaseLLMClient):
                         payload["max_tokens"] = budget + 4096
                     payload.pop("temperature", None)
 
+        wire_tools: list[dict[str, Any]] = []
         if tools:
-            # Anthropic tools omit the {"type": "function", "function": {...}} nesting
-            payload["tools"] = [
-                {
-                    "name": t.name,
-                    "description": t.description,
-                    "input_schema": t.parameters,
-                }
-                for t in tools
-            ]
+            for t in tools:
+                if isinstance(t, dict):
+                    wire_tools.append(t)
+                else:
+                    # Anthropic tools omit the {"type": "function", "function": {...}} nesting
+                    wire_tools.append({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+        if extra_tools:
+            for t in extra_tools:
+                if isinstance(t, dict):
+                    wire_tools.append(t)
+                else:
+                    wire_tools.append({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+        if wire_tools:
+            payload["tools"] = wire_tools
 
         payload.update(kwargs)
 
@@ -105,10 +120,17 @@ class AnthropicClient(BaseLLMClient):
         }
 
         resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
-        if resp.status_code == 400 and "temperature" in resp.text and "deprecated" in resp.text:
-            logger.warning("Temperature is deprecated for this model, retrying without temperature.")
+        if resp.status_code == 400 and "temperature" in resp.text.lower() and ("deprecated" in resp.text.lower() or "not supported" in resp.text.lower()):
+            logger.warning("Temperature is unsupported/deprecated for this model, retrying without temperature.")
             if "temperature" in payload:
                 del payload["temperature"]
+            resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
+
+        # Auto-retry for dot vs hyphen model names (e.g. claude-sonnet-5.5 -> claude-sonnet-5-5)
+        if resp.status_code == 422 and "model not found" in resp.text and "." in payload["model"]:
+            normalized_model = payload["model"].replace(".", "-")
+            logger.warning("Model '%s' not found, retrying with normalized model name '%s'...", payload["model"], normalized_model)
+            payload["model"] = normalized_model
             resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
 
         if resp.status_code != 200:
@@ -121,11 +143,28 @@ class AnthropicClient(BaseLLMClient):
         text = ""
         tool_calls = []
         thinking = ""
+        cited_refs: list[dict[str, str]] = []
+        cited_urls: set[str] = set()
+        source_refs: list[dict[str, str]] = []
+        source_urls: set[str] = set()
         
         for block in data.get("content", []):
+            if not isinstance(block, dict):
+                continue
             btype = block.get("type")
             if btype == "text":
                 text += block.get("text", "")
+                for cit in block.get("citations") or []:
+                    if not isinstance(cit, dict):
+                        continue
+                    url_val = (cit.get("url") or "").strip()
+                    if url_val and url_val not in cited_urls:
+                        cited_urls.add(url_val)
+                        cited_refs.append({
+                            "title": (cit.get("title") or "").strip(),
+                            "url": url_val,
+                            "kind": "citation",
+                        })
             elif btype == "tool_use":
                 tool_calls.append(ToolCall(
                     id=block.get("id", ""),
@@ -134,6 +173,22 @@ class AnthropicClient(BaseLLMClient):
                 ))
             elif btype == "thinking":
                 thinking += block.get("thinking", "")
+            elif btype == "web_search_tool_result":
+                res_items = block.get("content")
+                if isinstance(res_items, list):
+                    for item in res_items:
+                        if not isinstance(item, dict) or item.get("type") != "web_search_result":
+                            continue
+                        url_val = (item.get("url") or "").strip()
+                        if url_val and url_val not in source_urls:
+                            source_urls.add(url_val)
+                            source_refs.append({
+                                "title": (item.get("title") or "").strip(),
+                                "url": url_val,
+                                "kind": "source",
+                            })
+
+        citations = cited_refs if cited_refs else source_refs
 
         return LLMResponse(
             text=text.strip(),
@@ -142,6 +197,7 @@ class AnthropicClient(BaseLLMClient):
             finish_reason=data.get("stop_reason", ""),
             thinking=thinking if thinking else None,
             raw=data,
+            citations=citations if citations else None,
         )
 
     # ------------------------------------------------------------------

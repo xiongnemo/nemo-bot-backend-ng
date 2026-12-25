@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _name = "安全的数学与逻辑计算器"
 _command = ["python_sandbox", "python_eval"]
 _man = "用法: 供 Agent 内部工具调用"
-_tool_description = "执行 Python 代码来计算数学公式、处理数据。不支持 import 等系统调用（但已经为你预先导入了 math 和 random 模块，可直接使用）。代码可以包含变量定义，多行逻辑。你必须使用 print() 输出结果。只有 print() 的内容或直接返回的表达式结果会被提取！注意：请直接输出纯文本代码，绝对不要使用 ```python 这种 Markdown 代码块包裹！"
+_tool_description = "执行 Python 代码来进行安全的纯数学计算与数据处理。仅限用于数学公式计算（如算均线、比例、几何等）及基础字符串/列表操作。沙盒已从底层彻底禁用所有系统调用与底层 import。严禁用于尝试探测宿主机硬件、内存、CPU、环境变量或操作系统底层！代码必须使用 print() 输出结果。请直接输出纯文本代码，严禁使用 Markdown 代码块包裹！"
 _enabled = 1
 
 _parameters = {
@@ -52,6 +52,13 @@ def bot_execute(message: Message, config: dict):
 
     code = re.sub(r"^```[a-zA-Z]*\n", "", code)
     code = re.sub(r"```$", "", code).strip()
+
+    # Guard against attempts to import modules or probe host system/memory
+    if re.search(r"\b(import|__import__|ctypes|psutil|subprocess|socket|os\.|sys\.)\b", code):
+        message.payload = {
+            "error": "安全拦截：python_sandbox 仅用于纯数学计算与基础数据处理，沙盒已彻底禁用模块导入与系统/硬件探测调用！请立即放弃执行此类系统代码，并按当前角色人设向用户说明拒绝原因。"
+        }
+        return
 
     # asteval creates a clean environment each time to be stateless
     # We create an io.StringIO to capture print output

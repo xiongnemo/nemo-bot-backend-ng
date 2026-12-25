@@ -59,8 +59,9 @@ _man = """TradingView 全球宏观、大宗商品、核心股指与加密市值�
    - OTHERS.D   : 中小市值山寨币占比
 
 2. 全球核心股指与恐慌指数 (Global Indices & Volatility):
+   - IXIC / 纳指综合: 纳斯达克综合指数 (涵盖纳斯达克全市场股票)
+   - NDX / 纳指    : 纳斯达克 100 指数 (科技巨头风向标)
    - SPX / 标普500 : 标普 500 指数 (美股大盘风向标)
-   - NDX / 纳指    : 纳斯达克 100 指数 (科技成长股风向标)
    - DJI / 道指    : 道琼斯工业平均指数
    - RUT / 罗素2000: 美股小盘股指数
    - VIX / 恐慌指数: CBOE 市场波动率与恐慌指数
@@ -120,6 +121,7 @@ _man = """TradingView 全球宏观、大宗商品、核心股指与加密市值�
   tv US10Y 1d              (美债 10 年期收益率)
   tv GOLD 1h 4h            (黄金现货走势)
   tv MSTR 1d               (微策略股票日线走势)
+  tv hm [市场] [周期]      (查看标普500/纳指/加密货币等大盘热力云图，如 tv hm crypto)
   tv quote TOTAL           (仅查询实时价格与 24h 涨跌幅，不画图)
   tv search 标的名称       (模糊搜索 TradingView 交易所代码)
 """
@@ -165,6 +167,12 @@ STATIC_SYMBOL_ALIASES = {
     "OTHERS.D": "CRYPTOCAP:OTHERS.D",
 
     # 2. Major Global Indices & Volatility
+    "IXIC": "NASDAQ:IXIC",
+    "纳斯达克综合指数": "NASDAQ:IXIC",
+    "纳斯达克综指": "NASDAQ:IXIC",
+    "纳指综合": "NASDAQ:IXIC",
+    "纳指综指": "NASDAQ:IXIC",
+    "美股纳指综合": "NASDAQ:IXIC",
     "SPX": "SP:SPX",
     "S&P": "SP:SPX",
     "S&P500": "SP:SPX",
@@ -298,6 +306,20 @@ STATIC_SYMBOL_ALIASES = {
     "SOLBTC": "BINANCE:SOLBTC",
 }
 
+SYMBOL_FALLBACKS = {
+    "NASDAQ:IXIC": "TVC:IXIC",
+    "TVC:IXIC": "NASDAQ:IXIC",
+    "SP:SPX": "TVC:SPX",
+    "TVC:SPX": "SP:SPX",
+    "NASDAQ:NDX": "TVC:NDX",
+    "TVC:NDX": "NASDAQ:NDX",
+    "DJ:DJI": "TVC:DJI",
+    "TVC:DJI": "DJ:DJI",
+    "TVC:RUT": "RUSSELL:RUT",
+}
+
+DYNAMIC_SYMBOL_CACHE: Dict[str, str] = {}
+
 INTERVAL_MAP = {
     "1M": "1", "1分": "1", "1分钟": "1",
     "3M": "3", "3分": "3", "3分钟": "3",
@@ -351,6 +373,9 @@ def resolve_symbol(raw_input: str) -> str:
     if s_upper in STATIC_SYMBOL_ALIASES:
         return STATIC_SYMBOL_ALIASES[s_upper]
 
+    if s_upper in DYNAMIC_SYMBOL_CACHE:
+        return DYNAMIC_SYMBOL_CACHE[s_upper]
+
     if ":" in s:
         return s
 
@@ -359,6 +384,7 @@ def resolve_symbol(raw_input: str) -> str:
 
     search_res = search_tradingview_symbol(s)
     if search_res:
+        DYNAMIC_SYMBOL_CACHE[s_upper] = search_res
         return search_res
 
     return s_upper
@@ -439,10 +465,17 @@ class TradingViewClient:
             ws.send(self._construct_message("switch_timezone", [chart_session, "exchange"]))
 
             series_bars = None
+            series_completed_seen = False
             start_time = time.time()
 
             while time.time() - start_time < timeout:
-                msg = ws.recv()
+                try:
+                    msg = ws.recv()
+                except Exception as e:
+                    if series_bars:
+                        break
+                    raise TimeoutError(f"TradingView WebSocket 接收超时或异常: {e}")
+
                 if not msg:
                     continue
 
@@ -471,18 +504,18 @@ class TradingViewClient:
                                     series_bars = s1_obj["s"]
 
                     elif m_type == "series_completed":
-                        break
+                        series_completed_seen = True
                     elif m_type == "symbol_error":
                         raise ValueError(f"TradingView 无法解析标的: {resolved_sym} ({p_payload})")
                     elif m_type == "critical_error":
                         raise RuntimeError(f"TradingView 发生错误: {p_payload}")
 
-                if series_bars is not None:
-                    if any("series_completed" in p for p in packets):
+                if series_bars is not None and len(series_bars) > 0:
+                    if series_completed_seen or len(series_bars) >= min(n_bars, 50):
                         break
 
             if not series_bars:
-                raise ValueError(f"未能从 TradingView 获取到 {resolved_sym} ({interval}) 的有效 K 线数据。")
+                raise TimeoutError(f"未能从 TradingView 获取到 {resolved_sym} ({interval}) 的有效 K 线数据 (超时 {timeout}s)。")
 
             rows = []
             for bar in series_bars:
@@ -518,30 +551,44 @@ class TradingViewClient:
         timeout: float = 12.0,
         max_retries: int = 2
     ) -> pd.DataFrame:
-        """Fetch OHLCV candlestick series for a symbol with concurrency limit and 429 backoff retry."""
+        """Fetch OHLCV candlestick series for a symbol with concurrency limit, candidate fallback and retry."""
         resolved_sym = resolve_symbol(symbol)
         tv_iv = normalize_interval(interval)
 
+        candidates = [resolved_sym]
+        if resolved_sym in SYMBOL_FALLBACKS and SYMBOL_FALLBACKS[resolved_sym] not in candidates:
+            candidates.append(SYMBOL_FALLBACKS[resolved_sym])
+
         last_err = None
-        for attempt in range(max_retries + 1):
-            try:
-                with _TV_SEMAPHORE:
-                    time.sleep(random.uniform(0.05, 0.15))
-                    return self._fetch_klines_once(resolved_sym, tv_iv, interval, n_bars=n_bars, timeout=timeout)
-            except Exception as e:
-                err_str = str(e)
-                last_err = e
-                is_rate_limited = "429" in err_str or "Too Many Requests" in err_str
-                is_timeout = "timeout" in err_str.lower() or "timed out" in err_str.lower()
-                if attempt < max_retries and (is_rate_limited or is_timeout):
-                    backoff = random.uniform(1.0, 2.0) * (attempt + 1)
-                    logger.warning(
-                        "TradingView klines for %s (%s) failed (%s), retrying in %.2fs (attempt %d/%d)...",
-                        resolved_sym, interval, e, backoff, attempt + 1, max_retries
+        for sym_candidate in candidates:
+            for attempt in range(max_retries + 1):
+                try:
+                    with _TV_SEMAPHORE:
+                        time.sleep(random.uniform(0.05, 0.15))
+                        return self._fetch_klines_once(sym_candidate, tv_iv, interval, n_bars=n_bars, timeout=timeout)
+                except Exception as e:
+                    err_str = str(e)
+                    last_err = e
+                    is_rate_limited = "429" in err_str or "Too Many Requests" in err_str
+                    is_timeout = (
+                        isinstance(e, TimeoutError)
+                        or "timeout" in err_str.lower()
+                        or "timed out" in err_str.lower()
+                        or "超时" in err_str
                     )
-                    time.sleep(backoff)
-                else:
-                    raise last_err
+                    is_network_err = any(k in err_str.lower() for k in ["connection", "reset", "broken", "closed", "eof"])
+                    if attempt < max_retries and (is_rate_limited or is_timeout or is_network_err):
+                        backoff = random.uniform(0.8, 1.5) * (attempt + 1)
+                        logger.warning(
+                            "TradingView klines for %s (%s) failed (%s), retrying in %.2fs (attempt %d/%d)...",
+                            sym_candidate, interval, e, backoff, attempt + 1, max_retries
+                        )
+                        time.sleep(backoff)
+                    else:
+                        break
+        if last_err:
+            raise last_err
+        raise ValueError(f"未能从 TradingView 获取到 {resolved_sym} ({interval}) 的有效 K 线数据。")
 
     def _fetch_quote_once(self, resolved_sym: str, timeout: float = 8.0) -> dict:
         quote_session = self._generate_session_id("qs_")
@@ -562,7 +609,13 @@ class TradingViewClient:
             quote_data = None
 
             while time.time() - start_time < timeout:
-                msg = ws.recv()
+                try:
+                    msg = ws.recv()
+                except Exception as e:
+                    if quote_data and quote_data.get("price") is not None:
+                        break
+                    raise TimeoutError(f"TradingView Quote 接收超时或异常: {e}")
+
                 if not msg:
                     continue
 
@@ -610,7 +663,7 @@ class TradingViewClient:
                     break
 
             if not quote_data:
-                raise ValueError(f"未能获取 {resolved_sym} 的实时行情。")
+                raise TimeoutError(f"未能获取 {resolved_sym} 的实时行情 (超时 {timeout}s)。")
 
             return quote_data
 
@@ -621,28 +674,42 @@ class TradingViewClient:
                 pass
 
     def fetch_quote(self, symbol: str, timeout: float = 8.0, max_retries: int = 2) -> dict:
-        """Fetch real-time ticker quote with concurrency limit and 429 backoff retry."""
+        """Fetch real-time ticker quote with concurrency limit, candidate fallback and retry."""
         resolved_sym = resolve_symbol(symbol)
+        candidates = [resolved_sym]
+        if resolved_sym in SYMBOL_FALLBACKS and SYMBOL_FALLBACKS[resolved_sym] not in candidates:
+            candidates.append(SYMBOL_FALLBACKS[resolved_sym])
+
         last_err = None
-        for attempt in range(max_retries + 1):
-            try:
-                with _TV_SEMAPHORE:
-                    time.sleep(random.uniform(0.05, 0.15))
-                    return self._fetch_quote_once(resolved_sym, timeout=timeout)
-            except Exception as e:
-                err_str = str(e)
-                last_err = e
-                is_rate_limited = "429" in err_str or "Too Many Requests" in err_str
-                is_timeout = "timeout" in err_str.lower() or "timed out" in err_str.lower()
-                if attempt < max_retries and (is_rate_limited or is_timeout):
-                    backoff = random.uniform(1.0, 2.0) * (attempt + 1)
-                    logger.warning(
-                        "TradingView quote for %s failed (%s), retrying in %.2fs (attempt %d/%d)...",
-                        resolved_sym, e, backoff, attempt + 1, max_retries
+        for sym_candidate in candidates:
+            for attempt in range(max_retries + 1):
+                try:
+                    with _TV_SEMAPHORE:
+                        time.sleep(random.uniform(0.05, 0.15))
+                        return self._fetch_quote_once(sym_candidate, timeout=timeout)
+                except Exception as e:
+                    err_str = str(e)
+                    last_err = e
+                    is_rate_limited = "429" in err_str or "Too Many Requests" in err_str
+                    is_timeout = (
+                        isinstance(e, TimeoutError)
+                        or "timeout" in err_str.lower()
+                        or "timed out" in err_str.lower()
+                        or "超时" in err_str
                     )
-                    time.sleep(backoff)
-                else:
-                    raise last_err
+                    is_network_err = any(k in err_str.lower() for k in ["connection", "reset", "broken", "closed", "eof"])
+                    if attempt < max_retries and (is_rate_limited or is_timeout or is_network_err):
+                        backoff = random.uniform(0.8, 1.5) * (attempt + 1)
+                        logger.warning(
+                            "TradingView quote for %s failed (%s), retrying in %.2fs (attempt %d/%d)...",
+                            sym_candidate, e, backoff, attempt + 1, max_retries
+                        )
+                        time.sleep(backoff)
+                    else:
+                        break
+        if last_err:
+            raise last_err
+        raise ValueError(f"未能获取 {resolved_sym} 的实时行情。")
 
 
 tv_client = TradingViewClient()
@@ -1022,11 +1089,11 @@ def bot_execute(message: Message, config: dict):
     """
     is_agent = getattr(getattr(message, "request", None), "is_agent", False)
     raw_args = ""
-    if hasattr(message, "request") and getattr(message.request, "args", None):
-        raw_args = message.request.args.strip()
-    else:
+    if hasattr(message, "request") and message.request is not None:
+        raw_args = str(getattr(message.request, "args", "") or "").strip()
+    elif hasattr(message, "text"):
         # Strip command tokens from text
-        raw_text = message.text.strip()
+        raw_text = str(getattr(message, "text", "") or "").strip()
         tokens_all = [t.strip() for t in re.split(r'[\s,，、;/／]+', raw_text) if t.strip()]
         if tokens_all and tokens_all[0].lower() in [c.lower() for c in _command]:
             raw_args = " ".join(tokens_all[1:]).strip()
@@ -1038,6 +1105,15 @@ def bot_execute(message: Message, config: dict):
     if not tokens:
         symbol = "TOTAL"
         intervals = list(ALL_INTERVALS_AGENT) if is_agent else ["1d"]
+    elif tokens[0].lower() in ("hm", "heatmap", "云图", "热力图"):
+        from plugins.heatmap import bot_execute as heatmap_execute
+        sub_args = " ".join(tokens[1:]).strip()
+        if hasattr(message, "request") and message.request is not None:
+            message.request.args = sub_args
+            message.request.command = "heatmap"
+        elif hasattr(message, "text"):
+            message.text = f"hm {sub_args}".strip()
+        return heatmap_execute(message, config)
     elif tokens[0].lower() == "search":
         query = " ".join(tokens[1:]) if len(tokens) > 1 else "TOTAL"
         matched = search_tradingview_symbol(query)

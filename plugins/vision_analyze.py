@@ -144,12 +144,15 @@ def bot_execute(message: Message, config: dict) -> None:
             continue
             
         try:
-            response = client.chat(
+            res = client.chat(
                 model=actual_model,
                 messages=[chat_msg],
                 temperature=0.3,
             )
-            break
+            if res and res.text:
+                response = res
+                break
+            last_err = Exception(f"Vision model {actual_model} returned empty text")
         except Exception as e:
             logger.warning(f"Vision model {actual_model} failed: {e}")
             last_err = e

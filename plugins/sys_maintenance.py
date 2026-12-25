@@ -32,12 +32,13 @@ _man = """系统组件维护模式与功能开关管理（仅限超级管理员�
   /switch chat <on|off>                   - 仅开启/关闭聊天 Agent（关闭后显式调用将提示维护理由）
   /switch tagging <on|off>                - 仅开启/关闭后台图片视觉打标（关闭后静默跳过）
   /switch jobs <on|off>                   - 仅开启/关闭后台定时任务（关闭后静默跳过）
+  /switch gatekeeper <on|off>             - 仅开启/关闭新闻门禁（关闭后静默入库，不调用 LLM 且暂停推送）
   
   /maintenance reason <文字内容>          - 更新显式调用 Agent 时的维护提示语
   /maintenance test                       - 预览显式调用 Agent 时用户看到的维护文案
   /maintenance whitelist <add|del|list> [群号] - 管理维护模式豁免测试白名单群
 """
-_tool_description = "系统维护与功能开关管理。允许超级管理员控制聊天Agent、后台识图标注、定时任务的启闭及维护文案设置。"
+_tool_description = "系统维护与功能开关管理。允许超级管理员控制聊天Agent、后台识图标注、定时任务与新闻门禁的启闭及维护文案设置。"
 _enabled = 1
 _superuser_only = True
 _main_process_only = True
@@ -82,6 +83,7 @@ def bot_execute(message: Message, config: dict):
         chat_str = "🟢 开启" if st["chat"] else "🔴 已关闭"
         tagging_str = "🟢 开启" if st["tagging"] else "🔴 已关闭 (静默跳过)"
         jobs_str = "🟢 开启" if st["jobs"] else "🔴 已暂停 (静默跳过)"
+        gk_str = "🟢 开启" if st["gatekeeper"] else "🔴 已暂停 (静默入库，不调用 LLM 且暂停推送)"
         wl_str = ", ".join(st["whitelist_groups"]) if st["whitelist_groups"] else "无（全局生效）"
 
         msg_lines = [
@@ -91,11 +93,12 @@ def bot_execute(message: Message, config: dict):
             f"• 💬 聊天 Agent: {chat_str}",
             f"• 🖼️ 后台图片视觉打标: {tagging_str}",
             f"• ⏰ 后台定时任务: {jobs_str}",
+            f"• 📰 新闻门禁 (Gatekeeper): {gk_str}",
             "──────────────────────────",
             f"📢 当前维护提示理由:\n「{st['reason']}」",
             "──────────────────────────",
             f"🏷️ 豁免测试白名单群: {wl_str}",
-            "💡 提示: /maintenance on [理由] 一键开启维护；/switch <chat|tagging|jobs> <on|off> 单项开关。"
+            "💡 提示: /maintenance on [理由] 一键开启维护；/switch <chat|tagging|jobs|gatekeeper> <on|off> 单项开关。"
         ]
         message.reply("\n".join(msg_lines))
         return
@@ -109,6 +112,7 @@ def bot_execute(message: Message, config: dict):
             "• 💬 聊天 Agent: 🔴 已停用（显式调用将提示维护理由）",
             "• 🖼️ 后台图片打标: 🔴 已停用（静默跳过）",
             "• ⏰ 后台定时任务: 🔴 已暂停（静默跳过）",
+            "• 📰 新闻门禁: 🔴 已暂停（静默入库，不调用 LLM 且暂停推送）",
             "──────────────────────────",
             f"📢 维护回复已设为:\n「{active_reason}」"
         ]
@@ -117,7 +121,7 @@ def bot_execute(message: Message, config: dict):
 
     elif subcmd in ("off", "关闭", "disable", "恢复", "恢复正常"):
         sys_ctrl.set_maintenance_mode(False)
-        message.reply("✅ 系统维护模式已【解除】！\n• 聊天 Agent、后台图片打标与定时任务已全量恢复就绪。")
+        message.reply("✅ 系统维护模式已【解除】！\n• 聊天 Agent、后台图片打标、定时任务与新闻门禁已全量恢复就绪。")
         return
 
     elif subcmd in ("reason", "理由", "文案", "提示"):
@@ -192,6 +196,19 @@ def bot_execute(message: Message, config: dict):
         else:
             cur = sys_ctrl.is_jobs_enabled()
             message.reply(f"⏰ 后台定时任务当前状态: {'🟢 开启' if cur else '🔴 关闭'}\n用法: /switch jobs <on|off>")
+        return
+
+    elif subcmd in ("gatekeeper", "gk", "feed", "news", "新闻", "门禁"):
+        action = sub_args.lower()
+        if action in ("on", "1", "true", "开启", "开"):
+            sys_ctrl.set_component_switch("gatekeeper", True)
+            message.reply("📰 新闻门禁 (Gatekeeper) 已【开启】。")
+        elif action in ("off", "0", "false", "关闭", "关"):
+            sys_ctrl.set_component_switch("gatekeeper", False)
+            message.reply("📰 新闻门禁 (Gatekeeper) 已【关闭】（新资讯将静默入库，不调用 LLM 且不向群广播）。")
+        else:
+            cur = sys_ctrl.is_gatekeeper_enabled()
+            message.reply(f"📰 新闻门禁 (Gatekeeper) 当前状态: {'🟢 开启' if cur else '🔴 关闭'}\n用法: /switch gatekeeper <on|off>")
         return
 
     elif subcmd in ("whitelist", "白名单", "wl"):

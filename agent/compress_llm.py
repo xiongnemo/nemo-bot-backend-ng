@@ -11,6 +11,12 @@ logger = logging.getLogger(__name__)
 
 def call_cheap_model(system: str, user_text: str) -> str | None:
     """Call the configured reflection model (with fallback list). Returns text or None."""
+    from runtime import context as rt_context
+    sys_ctrl = getattr(rt_context, "system_control", None)
+    if sys_ctrl is not None and not sys_ctrl.is_jobs_enabled():
+        logger.info("[compress] Skipped cheap model call (disabled by system_control).")
+        return None
+
     from config import get_reflection_model
     from nemollm.registry import get_client
     from nemollm import ChatMessage

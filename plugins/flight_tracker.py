@@ -7,6 +7,7 @@ from utilities import generic_exception_handler
 logger = logging.getLogger(__name__)
 
 _command = ["flight", "航班", "shairport"]
+_require_space = True
 _name = "实时航班查询"
 _man = """实时航班查询（数据源: FlightRadar24）。
 用法: {0} <航班号>

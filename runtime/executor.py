@@ -30,6 +30,16 @@ logger = logging.getLogger(__name__)
 def _init_plugin_worker():
     """Called once per worker process on startup — preloads all plugins."""
     try:
+        import signal
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except Exception:
+            pass
+        if hasattr(signal, "SIGBREAK"):
+            try:
+                signal.signal(signal.SIGBREAK, signal.SIG_IGN)
+            except Exception:
+                pass
         from store.database import Database
         from store.state_store import StateStore
         from store.system_control import SystemControl
@@ -255,7 +265,26 @@ class Executor:
         logger.info("Plugin worker pool restarted successfully with %d workers.", self._plugin_workers)
 
     def shutdown(self, wait: bool = True):
-        logger.info("Shutting down executor...")
-        self.dispatch_pool.shutdown(wait=False)
-        self.plugin_pool.shutdown(wait=wait)
+        logger.info("Shutting down executor (wait=%s)...", wait)
+        try:
+            self.dispatch_pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            self.dispatch_pool.shutdown(wait=False)
+        except Exception as e:
+            logger.debug("Error shutting down dispatch pool: %s", e)
+
+        try:
+            if not wait:
+                # Forcefully terminate all plugin worker child processes so they exit immediately
+                for p in getattr(self.plugin_pool, "_processes", {}).values():
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+            self.plugin_pool.shutdown(wait=wait, cancel_futures=True)
+        except TypeError:
+            self.plugin_pool.shutdown(wait=wait)
+        except Exception as e:
+            logger.debug("Error shutting down plugin pool: %s", e)
+
         logger.info("Executor shutdown complete.")

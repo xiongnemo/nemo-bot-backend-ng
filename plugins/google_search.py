@@ -18,7 +18,10 @@ _tool_description = (
     "使用 Google 搜索引擎查询实时信息。当需要获取最新的互联网内容（如新闻、股市、热点、事实）时，应调用此工具。"
     "参数(query)传入你要搜索的自然语言问题。返回模型总结的文本内容以及引用的URL参考链接。"
 )
-_enabled = 1
+# Google Grounding 搜索插件
+# 注：Google 已停止在免费模型上支持 Google Grounding (googleSearch) 工具调用，
+# 且上游已下线 gemini-2.5 系列模型，因此本插件默认停用 (_enabled = 0)。
+_enabled = 0
 
 def _do_search(query: str, model: str, base_url: str, api_key: str) -> dict:
     payload = {
@@ -36,6 +39,9 @@ def _do_search(query: str, model: str, base_url: str, api_key: str) -> dict:
 
 @generic_exception_handler
 def bot_execute(message: Message, config: dict):
+    if not _enabled:
+        raise Exception("503: nemo: 谷歌搜索插件当前已停用（上游免费 Gemini 模型已停止提供 Google Grounding 支持）。")
+
     query = message.request.args.strip()
     if not query:
         raise Exception("400: nemo: 请提供搜索关键词，例如：gsearch 苹果发布会最新消息")
@@ -47,8 +53,8 @@ def bot_execute(message: Message, config: dict):
     if not api_key or not base_url:
         raise Exception("500: nemo: 系统未配置 Gemini API Key，无法使用谷歌搜索功能。")
         
-    primary_model = "gemini-2.5-flash"
-    fallback_model = "gemini-2.5-flash-lite"
+    primary_model = "gemini-3.5-flash"
+    fallback_model = "gemini-3.5-flash-lite"
     
     data = None
     try:

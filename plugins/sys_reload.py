@@ -40,8 +40,33 @@ def reload_feed_service() -> bool:
     return False
 
 
-# Automatically reload FeedService when this module is reloaded
+def reload_system_control() -> bool:
+    """Dynamically reloads store.system_control and updates context.system_control."""
+    try:
+        import sys
+        import importlib
+        if "store.system_control" in sys.modules:
+            import store.system_control
+            importlib.reload(store.system_control)
+            from store.system_control import SystemControl
+            from runtime import context
+            main_mod = sys.modules.get("__main__")
+            state_store = getattr(context, "state_store", None) or getattr(main_mod, "state_store", None)
+            if state_store:
+                new_sc = SystemControl(state_store)
+                context.system_control = new_sc
+                if main_mod:
+                    main_mod.system_control = new_sc
+                logger.info("Successfully hot-reloaded SystemControl in live runtime process!")
+                return True
+    except Exception as e:
+        logger.exception("Failed to reload system_control: %s", e)
+    return False
+
+
+# Automatically reload FeedService and SystemControl when this module is reloaded
 reload_feed_service()
+reload_system_control()
 
 
 _name = "系统统一热重载"

@@ -130,6 +130,9 @@ def setup():
     system_control = SystemControl(state_store)
     context.system_control = system_control
 
+    from core.paper_trading import PaperTradingService
+    context.paper_trading_service = PaperTradingService(db, sender=sender, state_store=state_store)
+
     # 3. LLM
     init_registry(app_config.backend_config.get("llm", {}))
 
@@ -308,6 +311,14 @@ def reload_backend():
     feed_service_reloaded = False
     try:
         import importlib
+        import store.system_control
+        importlib.reload(store.system_control)
+        from store.system_control import SystemControl
+        if getattr(context, "state_store", None):
+            context.system_control = SystemControl(context.state_store)
+            system_control = context.system_control
+            logger.info("Hot-reloaded system_control successfully")
+
         import core.feed_service
         importlib.reload(core.feed_service)
         from core.feed_service import FeedService
@@ -397,13 +408,26 @@ def inline_eval():
             actions = res_dict.get("actions", [])
             texts = [a.get("text", "") for a in actions if a.get("text")]
             result_text = "\n".join(texts).strip() if texts else "（指令执行完毕，无输出）"
+            photo_urls = [a.get("photo_url") for a in actions if a.get("photo_url")]
+            photo_url = photo_urls[0] if photo_urls else None
+            photo_base64 = None
+            if photo_url and os.path.exists(photo_url):
+                try:
+                    import base64
+                    with open(photo_url, "rb") as img_f:
+                        photo_base64 = base64.b64encode(img_f.read()).decode("utf-8")
+                except Exception as e:
+                    logger.warning("Failed to encode photo_url %s to base64: %s", photo_url, e)
             return jsonify({
                 "status": "ok",
                 "type": "command_result",
                 "plugin": route.plugin,
                 "query": query,
                 "title": f"[{route.plugin}] {query}",
-                "text": result_text
+                "text": result_text,
+                "photo_url": photo_url,
+                "photo_urls": photo_urls,
+                "photo_base64": photo_base64
             })
 
         return jsonify({
@@ -448,7 +472,7 @@ def get_telegram_commands_list() -> list[dict]:
     loaded_plugins = get_loaded_plugins()
     for mod_name, mod in loaded_plugins.items():
         try:
-            if getattr(mod, "_enabled", True) is False:
+            if not getattr(mod, "_enabled", True):
                 continue
             # Skip hidden/private plugins (e.g. ctj) from public Telegram menu tips
             if getattr(mod, "_hide_from_agent", False) is True:
@@ -649,9 +673,11 @@ def _handle_ingest(payload: dict):
         # --- Group Ambient Digest (L1) Start ---
         try:
             from runtime import context as rt_context
-            if msg.group_id and rt_context.group_digest_store is not None:
-                if rt_context.group_digest_store.record(msg.group_id):
-                    executor.submit_dispatch(rt_context.group_digest_store.compress, msg.group_id)
+            sys_ctrl = getattr(rt_context, "system_control", None)
+            if sys_ctrl is None or sys_ctrl.is_jobs_enabled():
+                if msg.group_id and rt_context.group_digest_store is not None:
+                    if rt_context.group_digest_store.record(msg.group_id):
+                        executor.submit_dispatch(rt_context.group_digest_store.compress, msg.group_id)
         except Exception:
             logger.exception("Group digest tracking failed")
         # --- Group Ambient Digest (L1) End ---
@@ -712,6 +738,9 @@ def _execute_command(msg, route):
     
     # We mutate the MessageRequest args for the plugin to see exactly what matched
     msg_dict = msg.to_dict()
+    original_text = msg_dict["request"].get("args", "")
+    if not msg_dict["request"].get("raw_message"):
+        msg_dict["request"]["raw_message"] = original_text
     msg_dict["request"]["args"] = route.args
     msg_dict["request"]["command"] = route.plugin
     
@@ -800,20 +829,60 @@ if __name__ == "__main__":
             print(f"{c['command']} - {c['description']}")
         sys.exit(0)
 
+    # Kick off an immediate non-blocking offline catch-up sync for active paper-trading positions/orders
+    if getattr(context, "paper_trading_service", None) and executor:
+        executor.submit_dispatch(context.paper_trading_service.sync_all_active)
+
     import atexit
+    import signal
+    import os
+
+    _cleaned_up = False
+
+    def do_cleanup():
+        global _cleaned_up
+        if _cleaned_up:
+            return
+        _cleaned_up = True
+        logger.info("Shutting down nemo-bot...")
+        if scheduler:
+            try:
+                scheduler.shutdown(wait=False)
+            except Exception:
+                pass
+        if executor:
+            try:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
+        if hasattr(state_store, "close"):
+            try:
+                state_store.close()
+            except Exception:
+                pass
+
     @atexit.register
     def cleanup():
-        logger.info("Shutting down...")
-        if scheduler:
-            scheduler.shutdown()
-        if executor:
-            executor.shutdown()
-        if hasattr(state_store, "close"):
-            state_store.close()
+        do_cleanup()
+
+    def sigint_handler(signum, frame):
+        logger.info("Interrupt received (Ctrl+C). Exiting immediately...")
+        do_cleanup()
+        os._exit(0)
+
+    try:
+        signal.signal(signal.SIGINT, sigint_handler)
+    except Exception as e:
+        logger.debug("Could not register SIGINT handler: %s", e)
 
     server_cfg = app_config.backend_config.get("server", {})
-    app.run(
-        host=server_cfg.get("host", "0.0.0.0"),
-        port=server_cfg.get("port", 42164),
-    )
+    try:
+        app.run(
+            host=server_cfg.get("host", "0.0.0.0"),
+            port=server_cfg.get("port", 42164),
+        )
+    except KeyboardInterrupt:
+        logger.info("KeyboardInterrupt caught in main loop. Exiting...")
+        do_cleanup()
+        os._exit(0)
 
