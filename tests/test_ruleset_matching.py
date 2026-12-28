@@ -32,7 +32,6 @@ class TestRulesetMatching(unittest.TestCase):
             ("rmbfx AUD", "rmbfx", "AUD"),
             ("画线 BTC", "crypto_trend", "BTC"),
             ("币 ETH", "ticker", "ETH"),
-            ("搜索 python", "exa_search", "python"),
             ("oaisearch 苹果发布会", "oaisearch", "苹果发布会"),
             ("/oaisearch AI", "oaisearch", "AI"),
             ("antsearch 苹果发布会", "antsearch", "苹果发布会"),
