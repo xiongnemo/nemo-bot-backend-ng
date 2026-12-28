@@ -58,7 +58,7 @@ class TestOpenAIResponsesClient(unittest.TestCase):
         }
         mock_post.return_value = mock_resp
 
-        client = OpenAIResponsesClient(base_url="https://relay.test/v1", api_key="k")
+        client = OpenAIResponsesClient(base_url="https://relay.test/v1", api_key="k", default_stream=False)
         res = client.chat(
             model="gpt-6.2-sol",
             messages=[ChatMessage(role="user", content="查新闻")],
@@ -205,7 +205,7 @@ class TestOpenAIResponsesClient(unittest.TestCase):
             description="Get weather",
             parameters={"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
         )
-        client = OpenAIResponsesClient(base_url="https://relay.test/v1", api_key="k")
+        client = OpenAIResponsesClient(base_url="https://relay.test/v1", api_key="k", default_stream=False)
         msgs = [
             ChatMessage(
                 role="user",
@@ -300,7 +300,7 @@ class TestAnthropicClientWebSearch(unittest.TestCase):
         }
         mock_post.return_value = mock_resp
 
-        client = AnthropicClient(base_url="https://relay.test/anthropic", api_key="k")
+        client = AnthropicClient(base_url="https://relay.test/anthropic", api_key="k", default_stream=False)
         ws_tool = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
         res = client.chat(
             model="claude-haiku-5-5",

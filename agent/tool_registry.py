@@ -70,13 +70,16 @@ class ToolRegistry:
         return self._tools.get(name)
 
     def get_tools_for_user(self, frontend: str, user_id: str) -> List[ToolDefinition]:
-        """Return only the tools this user is allowed to see."""
+        """Return only the tools this user is allowed to see (sorted deterministically for KV cache stability)."""
         su = is_superuser(frontend, user_id)
-        return [
-            entry.definition
-            for entry in self._tools.values()
-            if not entry.requires_superuser or su
-        ]
+        return sorted(
+            [
+                entry.definition
+                for entry in self._tools.values()
+                if not entry.requires_superuser or su
+            ],
+            key=lambda d: d.name,
+        )
 
     def load_defaults(self):
         """Auto-discover plugins from the plugins/ directory and register them.

@@ -12,14 +12,23 @@ from store.state_store import StateStore
 
 logger = logging.getLogger(__name__)
 
-def build_system_prompt(
+def build_prompt_parts(
     msg: Message,
     state_store: StateStore,
     model_name: str = "",
     max_steps: int = 8,
     tools: list | None = None,
-) -> str:
-    """Dynamically builds the system prompt with context and memory."""
+) -> tuple[str, str]:
+    """Build cache-friendly `(static_system_prompt, ephemeral_turn_context)`.
+
+    Follows Claude Code / CyberGroupmate KV-cache architecture:
+    - `static_system_prompt` holds ONLY stable instructions, persona, static host/capability
+      info, privilege-tier security policy, and static channel directory — remaining byte-identical
+      across turns so LLM prompt caching hits 90%+ on the prefix + append-only conversation history.
+    - `ephemeral_turn_context` holds volatile per-turn context (current clock, active speaker,
+      live affinity, user/group memory, inter-turn chatter, FTS hits) wrapped in `<system-reminder>`
+      for injection on the current user turn only (never persisted to history).
+    """
     from config import backend_config
     if backend_config.get("agent", {}).get("disable_think_tool", False):
         think_rule = "- 【思考与自然回复】当你在思考或通过工具（如气象、股票等）成功获取到所需的数据后，必须立即生成对用户的最终自然文本回复，严禁在获取到数据后再生成多余的无效思考过程。"
@@ -226,15 +235,15 @@ Agent Execution Rules:
     if msg.context.group_id:
         group_str = f"群名称: “{group_name}”, " if group_name else ""
         scene_desc = f"群组聊天 ({group_str}Group ID: {msg.context.group_id})"
-        group_identity_guideline = f"""
+        group_identity_guideline = """
 - 【群聊多人身份识别与防认错人规则】：
   * 当前处于【多人公共群聊】环境，群里有多个群友在同时交流。
   * 历史记录中所有 `role: "user"` 消息来自【不同的群友】，每条消息开头均标有 `[群友昵称 (ID: xxx)]`。
-  * 【本次触发你回复的目标用户】：**{msg.context.user_name} (ID: {msg.context.user_id})**。
+  * 本次触发你回复的目标用户以本轮 `<system-reminder>` 中标明的【正在和你对话的用户】为准。
   * **【严禁张冠李戴】**：
     1. 必须根据每条消息开头的 `[昵称 (ID: xxx)]` 严格辨认具体是谁在说话，严禁把 A 群友说过的话当成 B 群友说的！
-    2. 下方注入的【关于该用户的长期记忆】、【画像档案】和【好感度】**仅且仅属于当前发言者 {msg.context.user_name}**，严禁误套到其他群友或被提及的人身上！
-    3. 如果当前消息中包含引用回复，请明确分清：发消息的人是 {msg.context.user_name}，被引用的人是对方，不要主谓颠倒！
+    2. 本轮注入的【关于该用户的长期记忆】、【画像档案】和【好感度】**仅且仅属于当前发言者**，严禁误套到其他群友或被提及的人身上！
+    3. 如果当前消息中包含引用回复，请明确分清：发消息的人是当前发言者，被引用的人是对方，不要主谓颠倒！
     4. 【跨用户/跨时段主语继承限制】：当用户提问缺少具体的代币、股票或资产主语时（例如‘帮我算一下30m的144ema’、‘还能涨吗’、‘怎么跌了’），如果前情提要或上一轮提及该资产的发言来自其他群友，或者时间相隔较远，**绝对严禁直接盲目默认上一位群友提到的币种（例如严禁把别人几个小时前讨论的 DOT 当作当前群友的问题标的）**！必须结合近况综合判断，若标的不明确，应直接向当前用户确认（例如‘你指的是刚才说的 PAXG 还是别的标的？’），防止张冠李戴！"""
     else:
         scene_desc = "私聊 (Direct Message)"
@@ -244,7 +253,7 @@ Agent Execution Rules:
     tool_names = [t.name for t in tools] if tools else []
     cap_lines = [
         "- 视觉多模态看图：已就绪（可直接读取上下文近期图片缓冲区或调用 vision_analyze 工具进行深度看图分析）",
-        "- 实时全网搜索：已就绪（支持并发调用 Google Grounding、Exa 语义搜索与网页正文抓取）",
+        "- 实时全网搜索：已就绪（支持并发调用 oaisearch OpenAI 联网搜索、antsearch Anthropic 联网搜索、Exa 语义搜索与网页正文抓取）",
         "- 代码沙盒执行：已就绪（支持安全数学计算与 Python 代码运算）",
         "- 永续合约模拟盘（paper_trade）：已就绪！当群友说'帮我开多/开空/下单/买两千刀/开现货/平仓/查持仓/看模拟榜/下海'时，指的都是内置模拟盘，务必直接调用 paper_trade 执行（现货自动映射为 1x 做多），切勿拒绝说没有真实交易所权限",
     ]
@@ -253,25 +262,44 @@ Agent Execution Rules:
     cap_lines.append(f"- 单轮推理步数限制：最大允许 {max_steps} 步（请合理规划调用并在获取充足信息后及时收敛给出回答）")
     caps_overview = "\n".join(cap_lines)
 
-    context = f"""
-【实时环境信息】
-- 当前系统时间：{current_time_str}
-{model_line}{persona_line}{self_line}{avatar_line}- 正在和你对话的用户：{msg.context.user_name} (ID: {msg.context.user_id})
-- 用户权限等级：{admin_str}
-- 用户背景设定：{user_static_info}
-- 交互场景：{scene_desc}
+    # Static channel directory (ordered deterministically for KV cache stability)
+    channels_section = ""
+    try:
+        from runtime import context as rt_context
+        conn = rt_context.db.get_conn()
+        channels = conn.execute("SELECT name, description FROM channels ORDER BY name ASC").fetchall()
+        if channels:
+            feed_info = ["【内部资讯频道库 (search_feeds 专用)】", "你可以通过 search_feeds 工具搜索以下内部频道的新闻，请参考以下频道列表："]
+            for name, desc in channels:
+                feed_info.append(f"- 频道: {name} (描述: {desc})")
+            channels_section = "\n\n" + "\n".join(feed_info)
+    except Exception as e:
+        logger.error(f"Failed to load channels for prompt: {e}")
+
+    static_context = f"""
+【静态运行环境与权限策略】
+{model_line}{persona_line}{self_line}{avatar_line}- 用户权限等级：{admin_str}
 - 接入协议 (Adapter)：{msg.frontend}
 - 归一化平台 (Platform)：{get_platform(msg.frontend)}
-- 该用户名下已绑定的所有账号：{linked_accounts_str}
 - 宿主机系统 (OS)：{sys_name} {sys_release}
 - 宿主机默认编码：{sys_encoding}
 - Shell 指导原则：{shell_hint}{group_identity_guideline}
 
 【核心能力与推理状态】
-{caps_overview}
+{caps_overview}{channels_section}
 """
+    static_system = identity + static_context
 
-    # 3. Dynamic Memory Injection
+    # 3. Volatile Per-Turn Context & Dynamic Memory (injected ephemerally into current user turn)
+    turn_header = (
+        f"【本轮实时环境信息】\n"
+        f"- 当前系统时间：{current_time_str}\n"
+        f"- 正在和你对话的用户：{msg.context.user_name} (ID: {msg.context.user_id})\n"
+        f"- 用户背景设定：{user_static_info}\n"
+        f"- 交互场景：{scene_desc}\n"
+        f"- 该用户名下已绑定的所有账号：{linked_accounts_str}"
+    )
+
     memory_blocks: list[tuple[int, str]] = []
     
     # User memory (existing stale affinity-stat facts are hidden at injection time)
@@ -378,18 +406,6 @@ Agent Execution Rules:
         except Exception as e:
             logger.warning(f"Failed to load ambient context: {e}")
             
-    # Inject internal feed channels
-    try:
-        from runtime import context as rt_context
-        conn = rt_context.db.get_conn()
-        channels = conn.execute("SELECT name, description FROM channels").fetchall()
-        if channels:
-            feed_info = ["【内部资讯频道库 (search_feeds 专用)】", "你可以通过 search_feeds 工具搜索以下内部频道的新闻，请参考以下频道列表："]
-            for name, desc in channels:
-                feed_info.append(f"- 频道: {name} (描述: {desc})")
-            memory_blocks.append((5, "\n".join(feed_info)))
-    except Exception as e:
-        logger.error(f"Failed to load channels for prompt: {e}")
     memory_section = ""
     if memory_blocks:
         from agent.context_loader import trim_memory_blocks
@@ -398,6 +414,24 @@ Agent Execution Rules:
         trimmed = trim_memory_blocks(memory_blocks, budget)
         if trimmed:
             memory_section = "\n\n" + "\n\n".join(trimmed)
-        
-    # Combine everything
-    return identity + context + memory_section
+
+    ephemeral_turn_context = f"<system-reminder>\n{turn_header}{memory_section}\n</system-reminder>"
+    return static_system, ephemeral_turn_context
+
+
+def build_system_prompt(
+    msg: Message,
+    state_store: StateStore,
+    model_name: str = "",
+    max_steps: int = 8,
+    tools: list | None = None,
+) -> str:
+    """Backward-compatible wrapper returning combined static + ephemeral system prompt."""
+    static_sys, ephemeral_ctx = build_prompt_parts(
+        msg,
+        state_store,
+        model_name=model_name,
+        max_steps=max_steps,
+        tools=tools,
+    )
+    return f"{static_sys}\n\n{ephemeral_ctx}" if ephemeral_ctx else static_sys

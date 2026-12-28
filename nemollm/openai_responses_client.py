@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
 from .base import BaseLLMClient, parse_model_and_effort
+from .openai_client import _log_openai_cache_usage, _supports_openai_prompt_cache_params
 from .types import ChatMessage, LLMResponse, ToolCall, ToolDefinition
 
 logger = logging.getLogger(__name__)
@@ -51,10 +52,9 @@ class OpenAIResponsesClient(BaseLLMClient):
         api_key: str,
         timeout: int = 120,
         default_temperature: float | None = None,
-        default_stream: bool = False,
+        default_stream: bool = True,
     ):
-        super().__init__(base_url, api_key, timeout, default_temperature)
-        self.default_stream = default_stream
+        super().__init__(base_url, api_key, timeout, default_temperature, default_stream=default_stream)
 
     def chat(
         self,
@@ -72,6 +72,8 @@ class OpenAIResponsesClient(BaseLLMClient):
         effort = kwargs.pop("reasoning_effort", kwargs.pop("thinking_effort", effort))
         extra_tools = kwargs.pop("extra_tools", None)
         explicit_stream = kwargs.pop("stream", None)
+        cache_key = kwargs.pop("cache_key", None) or kwargs.pop("prompt_cache_key", None)
+        cache_retention = kwargs.pop("cache_retention", None) or kwargs.pop("prompt_cache_retention", None)
 
         # 1. Build Responses API input items
         wire_items: list[dict[str, Any]] = []
@@ -130,6 +132,12 @@ class OpenAIResponsesClient(BaseLLMClient):
         if explicit_stream is not None or is_stream:
             payload["stream"] = is_stream
 
+        if _supports_openai_prompt_cache_params(clean_model):
+            if cache_key:
+                payload["prompt_cache_key"] = str(cache_key)[:64]
+            if cache_retention:
+                payload["prompt_cache_retention"] = str(cache_retention)
+
         payload.update(kwargs)
 
         # 3. Execute request
@@ -144,23 +152,40 @@ class OpenAIResponsesClient(BaseLLMClient):
             "POST %s (model=%s, tools=%d, stream=%s)",
             url, clean_model, len(wire_tools), is_stream,
         )
-        resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout, stream=is_stream)
+        req_timeout = self._request_timeout()
+        resp = requests.post(url, json=payload, headers=headers, timeout=req_timeout, stream=is_stream)
 
-        # Handle models that do not support temperature
-        if resp.status_code == 400 and "temperature" in resp.text.lower():
-            logger.warning("Temperature is unsupported for model %s, retrying without temperature.", clean_model)
-            resp.close()
-            payload.pop("temperature", None)
-            resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout, stream=is_stream)
+        # Handle models that do not support temperature or prompt_cache_* params
+        if resp.status_code == 400:
+            err_low = resp.text.lower()
+            retried = False
+            if "temperature" in err_low and "temperature" in payload:
+                logger.warning("Temperature is unsupported for model %s, retrying without temperature.", clean_model)
+                payload.pop("temperature", None)
+                retried = True
+            if ("prompt_cache_key" in err_low or "prompt_cache_retention" in err_low) and (
+                "prompt_cache_key" in payload or "prompt_cache_retention" in payload
+            ):
+                logger.warning("prompt_cache_* params unsupported for model %s, retrying without them.", clean_model)
+                payload.pop("prompt_cache_key", None)
+                payload.pop("prompt_cache_retention", None)
+                retried = True
+            if retried:
+                resp.close()
+                resp = requests.post(url, json=payload, headers=headers, timeout=req_timeout, stream=is_stream)
 
         if resp.status_code != 200:
             err_preview = resp.text[:500]
             logger.error("OpenAI Responses API error: %d %s", resp.status_code, err_preview)
+            resp.close()
             resp.raise_for_status()
 
-        if is_stream:
-            return self._consume_stream(resp)
-        return self._consume_json(resp)
+        if is_stream and not self._is_json_response(resp):
+            result = self._consume_stream(resp)
+        else:
+            result = self._consume_json(resp)
+        _log_openai_cache_usage("OpenAI Responses", clean_model, result.usage)
+        return result
 
     # ------------------------------------------------------------------
     # Response Parsing (Non-Streaming & SSE Streaming)

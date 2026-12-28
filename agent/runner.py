@@ -11,11 +11,12 @@ from typing import List, Callable
 from core.message import Message
 from core.types import Action
 from nemollm import ChatMessage
+from nemollm.base import BaseLLMClient
 from nemollm.memory import ConversationMemory
 from store.conversation_store import ConversationStore
 
 from store.state_store import StateStore
-from .prompts import build_system_prompt
+from .prompts import build_prompt_parts, build_system_prompt
 from .tool_executor import ToolExecutor
 from .tool_registry import ToolRegistry
 
@@ -314,15 +315,15 @@ class AgentRunner:
             except Exception:
                 logger.exception("Failed to load recent messages for bare @mention")
 
-        # Append new user message with speaker injection if in group
+        # Append new user message with speaker injection if in group.
+        # `formatted_query` (without ephemeral `<system-reminder>`) is what gets persisted to history
+        # so prior turns remain strictly append-only and cacheable across turns.
         if gid:
             group_info = f" (Group: {message.context.group_name})" if getattr(message.context, "group_name", "") else ""
             formatted_query = f"[{message.context.user_name} (ID: {uid}){group_info}]:\n{effective_query}{reply_ctx}{img_str}{files_str}"
         else:
             formatted_query = f"{effective_query}{reply_ctx}{img_str}{files_str}"
-            
-        messages.append(ChatMessage(role="user", content=formatted_query))
-        
+
         # We'll collect new messages to save to history at the end
         new_messages_for_db = []
         
@@ -340,14 +341,21 @@ class AgentRunner:
         models = [m for _, m in registry.get_models()]
         primary_model = models[0] if models else ""
         
-        # 2. Build dynamic system prompt
-        system_prompt = build_system_prompt(
+        # 2. Build static system prompt (KV-cacheable) + ephemeral per-turn <system-reminder>
+        system_prompt, ephemeral_context = build_prompt_parts(
             message,
             self.state_store,
             model_name=primary_model,
             max_steps=self.max_steps,
             tools=tools,
         )
+
+        turn_user_content = (
+            f"{ephemeral_context}\n\n{formatted_query}"
+            if ephemeral_context
+            else formatted_query
+        )
+        messages.append(ChatMessage(role="user", content=turn_user_content))
         
         verbose_level = self.state_store.get("agent", "verbose_level", scope_key, default=0)
         
@@ -366,11 +374,16 @@ class AgentRunner:
             for client, actual_model in registry.get_models():
                 logger.info("Agent Step %d: calling LLM (model: %s)...", step + 1, actual_model)
                 try:
+                    chat_kwargs = {}
+                    if isinstance(client, BaseLLMClient):
+                        chat_kwargs["cache_key"] = f"agent:{scope_key}"
+                        chat_kwargs["cache_retention"] = "24h"
                     resp = client.chat(
                         model=actual_model,
                         messages=messages,
                         system=system_prompt,
                         tools=tools,
+                        **chat_kwargs,
                     )
                     registry.report_success(client, actual_model)
                     break  # Success!

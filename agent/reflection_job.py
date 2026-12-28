@@ -234,10 +234,16 @@ def run_reflection_job():
 
                     try:
                         from nemollm import ChatMessage
+                        from nemollm.base import BaseLLMClient
+                        chat_kwargs = {"response_format": "json"}
+                        if isinstance(client, BaseLLMClient):
+                            chat_kwargs["cache_key"] = "reflection"
+                            chat_kwargs["cache_retention"] = "24h"
                         resp = client.chat(
                             model=actual_model,
                             messages=[ChatMessage(role="user", content=f"{dm_hint}【对话记录】\n{history_text}")],
                             system=REFLECTION_PROMPT,
+                            **chat_kwargs,
                         )
                         break
                     except Exception as e:

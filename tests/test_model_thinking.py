@@ -100,7 +100,7 @@ class TestModelThinkingEffort(unittest.TestCase):
         }
         mock_post.return_value = mock_resp
 
-        client = OpenAIClient(base_url="https://api.openai.com/v1", api_key="test-key")
+        client = OpenAIClient(base_url="https://api.openai.com/v1", api_key="test-key", default_stream=False)
 
         # 1. GLM 5.3 with medium effort
         resp = client.chat(
@@ -157,7 +157,7 @@ class TestModelThinkingEffort(unittest.TestCase):
         }
         mock_post.return_value = mock_resp
 
-        client = OpenAIResponsesClient(base_url="https://api.openai.com/v1", api_key="test-key")
+        client = OpenAIResponsesClient(base_url="https://api.openai.com/v1", api_key="test-key", default_stream=False)
         resp = client.chat(
             model="glm-5.3:max",
             messages=[ChatMessage(role="user", content="Code review")]
@@ -183,7 +183,7 @@ class TestModelThinkingEffort(unittest.TestCase):
         }
         mock_post.return_value = mock_resp
 
-        client = AnthropicClient(base_url="https://api.anthropic.com", api_key="test-key", default_temperature=0.7)
+        client = AnthropicClient(base_url="https://api.anthropic.com", api_key="test-key", default_temperature=0.7, default_stream=False)
 
         # 1. Effort string "high" -> 8192 tokens budget
         # Temp should be stripped, max_tokens increased if needed
@@ -249,7 +249,7 @@ class TestModelThinkingEffort(unittest.TestCase):
         }
         mock_post.return_value = mock_resp
 
-        client = GeminiClient(base_url="https://generativelanguage.googleapis.com", api_key="test-key")
+        client = GeminiClient(base_url="https://generativelanguage.googleapis.com", api_key="test-key", default_stream=False)
 
         resp = client.chat(
             model="gemini-2.5-pro:medium",

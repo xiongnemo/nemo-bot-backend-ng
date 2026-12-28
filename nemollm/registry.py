@@ -36,10 +36,12 @@ class ModelRegistry:
         p_cfg = config.get("providers", {})
         global_timeout = config.get("timeout", 120)
         global_temperature = config.get("temperature", 0.7)
+        global_stream = bool(config.get("stream", True))
         for name, p_data in p_cfg.items():
             ptype = p_data.get("type", name)  # fallback to name if type missing
             timeout = p_data.get("timeout", global_timeout)
             temp = p_data.get("temperature", global_temperature)
+            stream = bool(p_data.get("stream", global_stream))
             
             if ptype == "openai":
                 self.providers[name] = OpenAIClient(
@@ -47,6 +49,7 @@ class ModelRegistry:
                     api_key=p_data.get("api_key", ""),
                     timeout=timeout,
                     default_temperature=temp,
+                    default_stream=stream,
                 )
             elif ptype == "openai-responses":
                 self.providers[name] = OpenAIResponsesClient(
@@ -54,7 +57,7 @@ class ModelRegistry:
                     api_key=p_data.get("api_key", ""),
                     timeout=timeout,
                     default_temperature=temp,
-                    default_stream=bool(p_data.get("stream", False)),
+                    default_stream=stream,
                 )
             elif ptype == "anthropic":
                 self.providers[name] = AnthropicClient(
@@ -62,6 +65,7 @@ class ModelRegistry:
                     api_key=p_data.get("api_key", ""),
                     timeout=timeout,
                     default_temperature=temp,
+                    default_stream=stream,
                 )
             elif ptype == "gemini":
                 self.providers[name] = GeminiClient(
@@ -69,6 +73,7 @@ class ModelRegistry:
                     api_key=p_data.get("api_key", ""),
                     timeout=timeout,
                     default_temperature=temp,
+                    default_stream=stream,
                 )
             else:
                 logger.warning(f"Unknown provider type '{ptype}' for provider '{name}'")

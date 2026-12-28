@@ -103,11 +103,31 @@ class BaseLLMClient(ABC):
     Every provider must implement at least `chat`.
     """
 
-    def __init__(self, base_url: str, api_key: str, timeout: int = 120, default_temperature: float | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        timeout: int = 120,
+        default_temperature: float | None = None,
+        default_stream: bool = True,
+    ):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self.default_temperature = default_temperature
+        self.default_stream = default_stream
+
+    def _request_timeout(self) -> tuple[float, float]:
+        """Return (connect_timeout, read_timeout) so dead hosts fail fast while streams stay alive."""
+        t = float(self.timeout)
+        return (min(30.0, t), t)
+
+    @staticmethod
+    def _is_json_response(resp) -> bool:
+        """Return True when the upstream responded with application/json instead of SSE."""
+        headers = getattr(resp, "headers", None)
+        ct = headers.get("content-type", "") if hasattr(headers, "get") else ""
+        return isinstance(ct, str) and "application/json" in ct.lower()
 
     @abstractmethod
     def chat(

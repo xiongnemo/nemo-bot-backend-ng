@@ -246,21 +246,186 @@ def distill_memes_with_llm(video_data: list[dict]) -> dict:
     return {}
 
 
-def ingest_into_cyber_mate_lore(distilled: dict, topic_label: str = "") -> tuple[int, int]:
+EVERGREEN_HEADER = "### 三、 长期沉淀热梗切口池 (Evergreen Catchphrases)"
+RECENT_HEADER = "### 四、 近期热点态势与实战情境 (最近 7 天滚动窗口)"
+LEGACY_AUTO_MARKER = "### 【夜间自动探索新增语料"
+MAX_EVERGREEN_PHRASES = 500
+MAX_RECENT_BLOCKS = 7
+PHRASES_PER_LINE = 6
+
+
+def _extract_phrases_from_text(text: str) -> list[str]:
+    """Extract catchphrases from both consolidated `「...」` and legacy `- "..."` formats."""
+    seen: set[str] = set()
+    out: list[str] = []
+    # Consolidated format: 「phrase」
+    for m in re.findall(r"「([^」]+)」", text):
+        p = m.strip()
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    # Legacy format: - "phrase"
+    for m in re.findall(r'^- "(.+?)"\s*$', text, re.M):
+        p = m.strip().strip('"').strip("'")
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _strip_phrases_subsection(block: str) -> str:
+    """Remove redundant `#### 最新流行切口与短句：` subsection from a recent block (phrases live in Section 3)."""
+    cleaned = re.sub(
+        r"\n*#### 最新流行切口与短句：\n(?:- [^\n]*\n?)*",
+        "\n\n",
+        block,
+    )
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def _parse_lore_file(content: str) -> tuple[str, list[str], list[str], list[str]]:
+    """Parse cyber_mate_lore.md into `(base_lore, evergreen_phrases, recent_blocks, legacy_raw_blocks)`."""
+    if not content.strip():
+        return "", [], [], []
+
+    if EVERGREEN_HEADER in content:
+        base_part, tail = content.split(EVERGREEN_HEADER, 1)
+        base_lore = re.sub(r"\n+---\s*$", "", base_part.rstrip()).rstrip()
+        if RECENT_HEADER in tail:
+            phrases_part, recent_part = tail.split(RECENT_HEADER, 1)
+        else:
+            phrases_part, recent_part = tail, ""
+        phrases = _extract_phrases_from_text(phrases_part)
+        recent_blocks = [
+            b.strip()
+            for b in re.split(r"(?=^### 【夜间自动探索新增语料)", recent_part, flags=re.M)
+            if b.strip() and b.strip().startswith(LEGACY_AUTO_MARKER)
+        ]
+        return base_lore, phrases, recent_blocks, []
+
+    if LEGACY_AUTO_MARKER in content:
+        idx = content.find(LEGACY_AUTO_MARKER)
+        base_lore = content[:idx].rstrip()
+        rest = content[idx:]
+        raw_blocks = [
+            b.strip()
+            for b in re.split(r"(?=^### 【夜间自动探索新增语料)", rest, flags=re.M)
+            if b.strip()
+        ]
+        phrases = _extract_phrases_from_text(rest)
+        recent_blocks = [
+            _strip_phrases_subsection(b) for b in raw_blocks[-MAX_RECENT_BLOCKS:]
+        ]
+        return base_lore, phrases, recent_blocks, raw_blocks
+
+    return content.rstrip(), [], [], []
+
+
+def _render_lore_file(base_lore: str, phrases: list[str], recent_blocks: list[str]) -> str:
+    """Render consolidated 3-tier cyber_mate_lore.md (base + evergreen phrases + rolling recent window)."""
+    parts = [base_lore.rstrip()] if base_lore.strip() else []
+
+    kept_phrases = phrases[-MAX_EVERGREEN_PHRASES:]
+    if kept_phrases:
+        phrase_lines = [f"---\n\n{EVERGREEN_HEADER}\n"]
+        for i in range(0, len(kept_phrases), PHRASES_PER_LINE):
+            chunk = kept_phrases[i : i + PHRASES_PER_LINE]
+            phrase_lines.append("- " + " / ".join(f"「{p}」" for p in chunk))
+        parts.append("\n".join(phrase_lines))
+
+    kept_recent = [b.strip() for b in recent_blocks[-MAX_RECENT_BLOCKS:] if b.strip()]
+    if kept_recent:
+        parts.append(f"---\n\n{RECENT_HEADER}\n\n" + "\n\n".join(kept_recent))
+
+    return "\n\n".join(parts) + "\n"
+
+
+def _append_raw_archive(archive_path: str, raw_text: str) -> None:
+    os.makedirs(os.path.dirname(archive_path), exist_ok=True)
+    with open(archive_path, "a", encoding="utf-8") as f:
+        f.write(raw_text)
+
+
+def consolidate_cyber_mate_lore(
+    lore_path: str | None = None,
+    archive_path: str | None = None,
+) -> dict:
+    """One-time / idempotent consolidation of personas/cyber_mate_lore.md.
+
+    Archives all legacy raw daily blocks into `data/discoveries/cyber_mate_lore_archive.md`,
+    keeps all unique catchphrases compactly in Section 3 (capped at MAX_EVERGREEN_PHRASES),
+    and retains only the latest MAX_RECENT_BLOCKS days of topics/scenarios in Section 4.
     """
-    Append new catchphrases and meme scenarios into personas/cyber_mate_lore.md.
+    base_dir = os.path.dirname(os.path.dirname(__file__))
+    lore_path = lore_path or os.path.join(base_dir, "personas", "cyber_mate_lore.md")
+    archive_path = archive_path or os.path.join(base_dir, "data", "discoveries", "cyber_mate_lore_archive.md")
+
+    if not os.path.exists(lore_path):
+        return {"ok": False, "reason": "lore file not found"}
+
+    with open(lore_path, "r", encoding="utf-8") as f:
+        old_content = f.read()
+
+    old_bytes = len(old_content.encode("utf-8"))
+    base_lore, phrases, recent_blocks, legacy_raw_blocks = _parse_lore_file(old_content)
+
+    archived_count = 0
+    if legacy_raw_blocks:
+        archive_header = "" if os.path.exists(archive_path) else "# 赛博群友夜间自动探索原始历史归档\n"
+        _append_raw_archive(archive_path, archive_header + "\n\n" + "\n\n".join(legacy_raw_blocks) + "\n")
+        archived_count = len(legacy_raw_blocks)
+
+    new_content = _render_lore_file(base_lore, phrases, recent_blocks)
+    with open(lore_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new_content)
+
+    new_bytes = len(new_content.encode("utf-8"))
+    logger.info(
+        "[Exploration] Consolidated %s: %d -> %d bytes (%d evergreen phrases, %d recent blocks, %d legacy blocks archived)",
+        lore_path, old_bytes, new_bytes, len(phrases[-MAX_EVERGREEN_PHRASES:]), len(recent_blocks[-MAX_RECENT_BLOCKS:]), archived_count,
+    )
+    return {
+        "ok": True,
+        "old_bytes": old_bytes,
+        "new_bytes": new_bytes,
+        "phrases_count": len(phrases[-MAX_EVERGREEN_PHRASES:]),
+        "recent_blocks_count": len(recent_blocks[-MAX_RECENT_BLOCKS:]),
+        "archived_legacy_blocks": archived_count,
+        "archive_path": archive_path,
+    }
+
+
+def ingest_into_cyber_mate_lore(
+    distilled: dict,
+    topic_label: str = "",
+    lore_path: str | None = None,
+    archive_path: str | None = None,
+) -> tuple[int, int]:
+    """
+    Archive full raw daily discovery to data/discoveries/cyber_mate_lore_archive.md,
+    merge new unique catchphrases into Section 3 (evergreen pool), and roll Section 4
+    (recent topics & scenarios) to the latest MAX_RECENT_BLOCKS entries.
     Returns (num_catchphrases_added, num_memes_added).
     """
     if not distilled:
         return 0, 0
 
     base_dir = os.path.dirname(os.path.dirname(__file__))
-    lore_path = os.path.join(base_dir, "personas", "cyber_mate_lore.md")
+    lore_path = lore_path or os.path.join(base_dir, "personas", "cyber_mate_lore.md")
+    archive_path = archive_path or os.path.join(base_dir, "data", "discoveries", "cyber_mate_lore_archive.md")
 
     existing_content = ""
     if os.path.exists(lore_path):
         with open(lore_path, "r", encoding="utf-8") as f:
             existing_content = f.read()
+
+    base_lore, existing_phrases, recent_blocks, legacy_raw_blocks = _parse_lore_file(existing_content)
+    if legacy_raw_blocks:
+        archive_header = "" if os.path.exists(archive_path) else "# 赛博群友夜间自动探索原始历史归档\n"
+        _append_raw_archive(archive_path, archive_header + "\n\n" + "\n\n".join(legacy_raw_blocks) + "\n")
+
+    existing_phrase_set = set(existing_phrases)
+    recent_blob = "\n".join(recent_blocks)
 
     new_catchphrases = distilled.get("new_catchphrases", []) or []
     new_memes = distilled.get("new_memes", []) or []
@@ -269,17 +434,18 @@ def ingest_into_cyber_mate_lore(distilled: dict, topic_label: str = "") -> tuple
     added_phrases = []
     for p in new_catchphrases:
         p_clean = p.strip().strip('"').strip("'")
-        if p_clean and p_clean not in existing_content:
+        if p_clean and p_clean not in existing_phrase_set and p_clean not in base_lore:
+            existing_phrase_set.add(p_clean)
             added_phrases.append(p_clean)
 
     added_memes = []
     for m in new_memes:
         sit = m.get("situation", "").strip()
         quote = m.get("quote", "").strip()
-        if sit and quote and quote not in existing_content:
+        if sit and quote and quote not in recent_blob and quote not in base_lore:
             added_memes.append((sit, quote))
 
-    if not added_phrases and not added_memes:
+    if not added_phrases and not added_memes and not topic_summaries:
         logger.info("[Exploration] No new unique memes to append.")
         return 0, 0
 
@@ -287,33 +453,51 @@ def ingest_into_cyber_mate_lore(distilled: dict, topic_label: str = "") -> tuple
     now_str = datetime.now(tz_bj).strftime("%Y-%m-%d %H:%M")
     header_extra = f" (话题: {topic_label})" if topic_label else ""
 
-    append_parts = [f"\n\n### 【夜间自动探索新增语料 ({now_str}){header_extra}】\n"]
-
+    # 1. Always append full raw record to permanent archive
+    raw_parts = [f"\n\n### 【夜间自动探索新增语料 ({now_str}){header_extra}】\n"]
     if topic_summaries:
-        append_parts.append("#### 话题核心态势与焦点：")
+        raw_parts.append("#### 话题核心态势与焦点：")
         for ts in topic_summaries:
-            append_parts.append(f"* **[{ts.get('topic')}]**: {ts.get('summary')}")
-        append_parts.append("")
-
+            raw_parts.append(f"* **[{ts.get('topic')}]**: {ts.get('summary')}")
+        raw_parts.append("")
     if added_phrases:
-        append_parts.append("#### 最新流行切口与短句：")
+        raw_parts.append("#### 最新流行切口与短句：")
         for p in added_phrases:
-            append_parts.append(f'- "{p}"')
-        append_parts.append("")
-
+            raw_parts.append(f'- "{p}"')
+        raw_parts.append("")
     if added_memes:
-        append_parts.append("#### 最新实战情境与神回复：")
+        raw_parts.append("#### 最新实战情境与神回复：")
         for sit, quote in added_memes:
-            append_parts.append(f"* **【情境：{sit}】**\n  > “{quote}”\n")
+            raw_parts.append(f"* **【情境：{sit}】**\n  > “{quote}”\n")
+    _append_raw_archive(archive_path, "\n".join(raw_parts))
 
-    full_append = "\n".join(append_parts)
+    # 2. Merge new catchphrases into evergreen pool (Section 3)
+    merged_phrases = existing_phrases + added_phrases
 
-    with open(lore_path, "a", encoding="utf-8") as f:
-        f.write(full_append)
+    # 3. Build compact recent block (topics + scenarios; phrases already merged into Section 3)
+    if topic_summaries or added_memes:
+        recent_parts = [f"### 【夜间自动探索新增语料 ({now_str}){header_extra}】\n"]
+        if topic_summaries:
+            recent_parts.append("#### 话题核心态势与焦点：")
+            for ts in topic_summaries:
+                recent_parts.append(f"* **[{ts.get('topic')}]**: {ts.get('summary')}")
+            recent_parts.append("")
+        if added_memes:
+            recent_parts.append("#### 最新实战情境与神回复：")
+            for sit, quote in added_memes:
+                recent_parts.append(f"* **【情境：{sit}】**\n  > “{quote}”\n")
+        recent_blocks.append("\n".join(recent_parts).strip())
+
+    # 4. Rewrite consolidated personas/cyber_mate_lore.md
+    new_content = _render_lore_file(base_lore, merged_phrases, recent_blocks)
+    with open(lore_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(new_content)
 
     logger.info(
-        "[Exploration] Successfully ingested %d catchphrases and %d meme scenarios into %s",
-        len(added_phrases), len(added_memes), lore_path
+        "[Exploration] Ingested %d catchphrases (total evergreen: %d) and %d meme scenarios (recent window: %d/%d) into %s (raw archived to %s)",
+        len(added_phrases), min(len(merged_phrases), MAX_EVERGREEN_PHRASES),
+        len(added_memes), min(len(recent_blocks), MAX_RECENT_BLOCKS), MAX_RECENT_BLOCKS,
+        lore_path, archive_path,
     )
     return len(added_phrases), len(added_memes)
 

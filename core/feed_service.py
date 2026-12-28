@@ -20,6 +20,34 @@ import config as app_config
 
 logger = logging.getLogger(__name__)
 
+# Static Gatekeeper system prompt placed in the `system` role so OpenAI / Anthropic
+# automatic prompt caching can reuse the entire instruction prefix across calls.
+GATEKEEPER_SYSTEM_PROMPT = """You are a smart news gateway (Gatekeeper).
+You evaluate a new incoming news piece against channel context, audience subscriptions, recent news history, and recent chat context.
+
+### Evaluation Rules
+1. Advertisements, self-promotion, or low-value clickbait:
+   Look out for phrases like "点击查看" (Click to view), "马上参与" (Participate now), "正在直播中" (Live broadcasting), "一图看懂" (Understand with one picture), "一文看懂" (Understand with one article), ">>", or meaningless placeholders. ALSO reject "teasing" messages (吊胃口的消息) that ask a question without providing the actual answer in the text (e.g. "what is the outlook? Read this article."). If it falls into this category, you MUST set should_forward to false, regardless of how important the topic seems.
+2. Deduplication:
+   Is it a duplicate or just a minor update of the events in the recent news history? Set is_duplicate to true if yes.
+3. Periodic digests:
+   Is it a periodic digest, morning/evening brief, or multi-topic recap (e.g. 早餐, 早报, 晚报, 每日汇总, 观点梳理)? If yes, set should_forward to false. Users only want breaking real-time single-event news.
+4. Geographic & Market Relevance (Strict Noise Filter for Trading/Macro/Crypto Groups):
+   - For groups focused on Gold, BTC, and US macro, REJECT routine domestic economic prints from secondary economies (e.g. routine domestic CPI/PMI/retail/trade data from Spain, UK, France, Germany, Italy, India, Australia, etc.). These do NOT move global Gold or BTC and cause severe notification fatigue.
+   - ONLY forward:
+     a) United States core macro (US CPI, Core PCE, Non-Farm Payrolls/NFP, ADP, Fed FOMC rate decisions, Powell speeches, US GDP).
+     b) Direct breaking news about Gold/Precious Metals (XAU, COMEX, major central bank reserves change) and Crypto/Bitcoin (major regulatory actions, sovereign adoption, catastrophic exchange/whale moves).
+     c) Major systemic global black swans (e.g. outbreak of war, direct major power military conflict, systemic banking collapse).
+5. High Conviction Bar:
+   - Only forward news that has genuine market-moving impact. When in doubt, do NOT forward.
+
+Return your evaluation as a strict JSON object with this exact format:
+{
+  "is_duplicate": boolean,
+  "should_forward": boolean,
+  "reason": "short explanation in Chinese (必须用中文写评语，说明为何转发或为何拒绝)"
+}"""
+
 class FeedService:
     @staticmethod
     def _is_roundup_or_digest(title: str, content: str = "") -> bool:
@@ -288,8 +316,8 @@ class FeedService:
                 logger.warning("No gatekeeper_model configured. Skipping LLM eval.")
                 return
 
-            # Context 1: Current System Time
-            current_time_str = time.strftime('%Y-%m-%d %H:%M:%S')
+            # Context 1: Current System Time (minute precision; placed at end of user prompt for cache prefix stability)
+            current_time_str = time.strftime('%Y-%m-%d %H:%M')
 
             from runtime import context
             conn = context.db.get_conn()
@@ -299,19 +327,20 @@ class FeedService:
             channel_desc_row = cur.fetchone()
             channel_desc = channel_desc_row['description'] if channel_desc_row else "Unknown channel"
 
-            # Context 3: Audience Subscriptions
-            group_ph = ','.join(['?'] * len(target_groups))
+            # Context 3: Audience Subscriptions (sorted deterministically for KV cache stability)
+            sorted_groups = sorted(set(target_groups))
+            group_ph = ','.join(['?'] * len(sorted_groups))
             cur = conn.execute("PRAGMA table_info(subscriptions)")
             gk_sub_cols = {row["name"] for row in cur.fetchall()}
             if "blacklist_keywords" in gk_sub_cols:
                 cur = conn.execute(
-                    f"SELECT target_group, keywords, blacklist_keywords FROM subscriptions WHERE channel_name = ? AND target_group IN ({group_ph})",
-                    [channel_name] + target_groups
+                    f"SELECT target_group, keywords, blacklist_keywords FROM subscriptions WHERE channel_name = ? AND target_group IN ({group_ph}) ORDER BY target_group ASC",
+                    [channel_name] + sorted_groups
                 )
             else:
                 cur = conn.execute(
-                    f"SELECT target_group, keywords FROM subscriptions WHERE channel_name = ? AND target_group IN ({group_ph})",
-                    [channel_name] + target_groups
+                    f"SELECT target_group, keywords FROM subscriptions WHERE channel_name = ? AND target_group IN ({group_ph}) ORDER BY target_group ASC",
+                    [channel_name] + sorted_groups
                 )
             subs = cur.fetchall()
             subs_lines = []
@@ -321,70 +350,58 @@ class FeedService:
                 subs_lines.append(f"- 受众 {row['target_group']}: 关注白名单 [{row['keywords']}]{bl_text}")
             subs_text = "\n".join(subs_lines) if subs_lines else "No specific keywords."
 
-            # Context 4: Recent Chat History
-            cur = conn.execute(
-                f"SELECT group_id, user_name, text FROM messages WHERE group_id IN ({group_ph}) ORDER BY timestamp DESC LIMIT 15",
-                target_groups
-            )
-            msgs = cur.fetchall()
-            chat_hist = "\n".join([f"[{row['group_id']}] {row['user_name']}: {row['text']}" for row in reversed(msgs)]) if msgs else "No recent chat history."
-
-            # Context 5: Recent history for this channel (last 3 hours)
+            # Context 4: Recent News History (last 3 hours, rendered chronologically ASC without shifting indices)
             cutoff = time.time() - 3 * 3600
             cur = conn.execute(
-                "SELECT title, content FROM feeds WHERE channel_name = ? AND created_at > ? AND id != ? ORDER BY created_at DESC LIMIT 10",
+                "SELECT title, content, created_at FROM feeds WHERE channel_name = ? AND created_at > ? AND id != ? ORDER BY created_at DESC LIMIT 10",
                 (channel_name, cutoff, feed_id)
             )
-            history = cur.fetchall()
+            history = list(reversed(cur.fetchall()))
             
             history_text = "No recent history."
             if history:
-                history_text = "\n\n".join([f"[{i+1}] {row['title']}\n{row['content']}" for i, row in enumerate(history)])
+                hist_parts = []
+                for row in history:
+                    ts_lbl = time.strftime('%m-%d %H:%M', time.localtime(row['created_at'])) if row['created_at'] else ""
+                    body_snip = (row['content'] or '').strip()[:300]
+                    hist_parts.append(f"[{ts_lbl}] {row['title']}\n{body_snip}".strip())
+                history_text = "\n\n".join(hist_parts)
 
-            prompt = f"""You are a smart news gateway (Gatekeeper).
-You need to evaluate a new incoming news piece against recent history, audience interests, and recent chat context.
+            # Context 5: Recent Chat History (truncated per message to avoid chat-spam token burn)
+            cur = conn.execute(
+                f"SELECT group_id, user_name, text FROM messages WHERE group_id IN ({group_ph}) ORDER BY timestamp DESC LIMIT 15",
+                sorted_groups
+            )
+            msgs = cur.fetchall()
+            chat_hist = (
+                "\n".join(
+                    f"[{row['group_id']}] {row['user_name']}: {(row['text'] or '').strip()[:120]}"
+                    for row in reversed(msgs)
+                )
+                if msgs else "No recent chat history."
+            )
 
-### System Context
-- Current Time: {current_time_str}
+            # Split into two user messages so OpenAI / Anthropic KV-cache locks onto the
+            # stable channel/subscriptions/news-history message (~90%+ cache hit verified live),
+            # while volatile chat + current news live cleanly in the final turn message.
+            stable_context_msg = f"""### Channel & Audience Subscriptions
 - Channel Name: {channel_name}
 - Channel Description: {channel_desc}
-
-### Audience Subscriptions
-The news will be pushed to the following groups, who have these subscriptions/interests:
 {subs_text}
 
-### Recent Chat History (from target groups)
+### Recent News History (for deduplication)
+{history_text}"""
+
+            volatile_news_msg = f"""### Recent Chat History (from target groups)
 {chat_hist}
 
-### Recent News History (for deduplication)
-{history_text}
-
-### New News
+### Current News to Evaluate
+- Current Time: {current_time_str}
 Title: {title}
-Content: {content}
+Content: {content}"""
 
-### Your Task
-Evaluate the new news:
-1. Is it an advertisement, self-promotion, or low-value clickbait? Look out for phrases like "点击查看" (Click to view), "马上参与" (Participate now), "正在直播中" (Live broadcasting), "一图看懂" (Understand with one picture), "一文看懂" (Understand with one article), ">>", or meaningless placeholders. ALSO reject "teasing" messages (吊胃口的消息) that ask a question without providing the actual answer in the text (e.g. "what is the outlook? Read this article."). If it falls into this category, you MUST set should_forward to false, regardless of how important the topic seems.
-2. Is it a duplicate or just a minor update of the events in the history? (Set is_duplicate to true if yes)
-3. Is it a periodic digest, morning/evening brief, or multi-topic recap (e.g. 早餐, 早报, 晚报, 每日汇总, 观点梳理)? If yes, set should_forward to false. Users only want breaking real-time single-event news.
-4. Geographic & Market Relevance (Strict Noise Filter for Trading/Macro/Crypto Groups):
-   - For groups focused on Gold, BTC, and US macro, REJECT routine domestic economic prints from secondary economies (e.g. routine domestic CPI/PMI/retail/trade data from Spain, UK, France, Germany, Italy, India, Australia, etc.). These do NOT move global Gold or BTC and cause severe notification fatigue.
-   - ONLY forward:
-     a) United States core macro (US CPI, Core PCE, Non-Farm Payrolls/NFP, ADP, Fed FOMC rate decisions, Powell speeches, US GDP).
-     b) Direct breaking news about Gold/Precious Metals (XAU, COMEX, major central bank reserves change) and Crypto/Bitcoin (major regulatory actions, sovereign adoption, catastrophic exchange/whale moves).
-     c) Major systemic global black swans (e.g. outbreak of war, direct major power military conflict, systemic banking collapse).
-5. High Conviction Bar:
-   - Only forward news that has genuine market-moving impact. When in doubt, do NOT forward.
-
-Return your evaluation as a strict JSON object with this format:
-{{
-  "is_duplicate": boolean,
-  "should_forward": boolean,
-  "reason": "short explanation in Chinese (必须用中文写评语，说明为何转发或为何拒绝)"
-}}
-"""
-            # Request JSON mode natively since we added it
+            # Request JSON mode natively with static system prompt + 24h cache affinity
+            from nemollm.base import BaseLLMClient
             response = None
             last_err = None
             
@@ -396,11 +413,21 @@ Return your evaluation as a strict JSON object with this format:
                     continue
                     
                 try:
+                    chat_kwargs = {
+                        "temperature": 0.1,
+                        "response_format": "json",
+                    }
+                    if isinstance(client, BaseLLMClient):
+                        chat_kwargs["cache_key"] = f"gatekeeper:{channel_name}"
+                        chat_kwargs["cache_retention"] = "24h"
                     response = client.chat(
                         model=actual_model,
-                        messages=[ChatMessage(role="user", content=prompt, name="")],
-                        temperature=0.1,
-                        response_format="json"
+                        messages=[
+                            ChatMessage(role="user", content=stable_context_msg, name=""),
+                            ChatMessage(role="user", content=volatile_news_msg, name=""),
+                        ],
+                        system=GATEKEEPER_SYSTEM_PROMPT,
+                        **chat_kwargs,
                     )
                     break
                 except Exception as e:
