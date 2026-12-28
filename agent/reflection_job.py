@@ -253,12 +253,11 @@ def run_reflection_job():
 
                 if not resp:
                     logger.error(f"[Reflection] All reflection models failed for scope {scope} batch {i}-{i+batch_size}. Last error: {last_err}")
-                    continue
-
-                data = _parse_reflection_json(resp.text)
-                n_topics, n_facts = _apply_reflection_data(data, scope, state_store)
-                total_topics += n_topics
-                total_facts += n_facts
+                else:
+                    data = _parse_reflection_json(resp.text)
+                    n_topics, n_facts = _apply_reflection_data(data, scope, state_store)
+                    total_topics += n_topics
+                    total_facts += n_facts
             except Exception as e:
                 logger.error("[Reflection] Failed to process batch %d-%d for scope %s: %s", i, i+batch_size, scope, e)
 

@@ -106,6 +106,29 @@ def _split_turns(history: list[dict]) -> list[list[dict]]:
     return turns
 
 
+def _filter_historical_tool_rows(history: list[dict]) -> list[dict]:
+    """Drop historical raw `tool` rows and empty `assistant(tool_calls)` shells.
+
+    Strips legacy `tool_calls` metadata from historical assistant messages so prior
+    turns never leak bulky raw tool dumps or orphaned tool calls into future prompts.
+    """
+    cleaned: list[dict] = []
+    for row in history:
+        role = row.get("role")
+        if role == "tool":
+            continue
+        if role == "assistant":
+            content = (row.get("content") or "").strip()
+            meta = row.get("metadata") or {}
+            if not content and meta.get("tool_calls"):
+                continue
+            if meta.get("tool_calls"):
+                new_meta = {k: v for k, v in meta.items() if k != "tool_calls"}
+                row = {**row, "metadata": new_meta}
+        cleaned.append(row)
+    return cleaned
+
+
 def load_weighted_history(conv_store, scope_key: str, current_uid: str,
                           is_group: bool, cfg: dict | None = None,
                           state_store: Any | None = None) -> list[ChatMessage]:
@@ -127,10 +150,10 @@ def load_weighted_history(conv_store, scope_key: str, current_uid: str,
         pass
 
     if not is_group:
-        history = conv_store.get_history(scope_key, max_turns=30)
+        history = _filter_historical_tool_rows(conv_store.get_history(scope_key, max_turns=30))
         return [_to_chat_message(d, current_persona, switched_at) for d in history]
 
-    history = conv_store.get_history(scope_key, max_turns=int(c["raw_turns"]))
+    history = _filter_historical_tool_rows(conv_store.get_history(scope_key, max_turns=int(c["raw_turns"])))
     turns = _split_turns(history)
 
     own_indices = []

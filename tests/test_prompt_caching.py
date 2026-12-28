@@ -295,6 +295,31 @@ class TestPromptCachingArchitecture(unittest.TestCase):
             with open(arch_p, encoding="utf-8") as f:
                 self.assertIn("全新热梗11", f.read())
 
+    def test_ephemeral_reminder_contains_persona_voice_anchor_and_no_disclaimer(self):
+        import os
+        from core.message import Message
+        from store.persona_store import PersonaStore
+
+        state = MagicMock()
+        state.get.side_effect = lambda ns, sc, k, default=None: "kurumi" if (ns == "persona" and k == "active_id") else default
+        state.list_all.return_value = {}
+
+        ps = PersonaStore(os.path.join(os.path.dirname(os.path.dirname(__file__)), "personas"), state)
+        kurumi = ps.get_persona("kurumi")
+        self.assertIsNotNone(kurumi)
+        self.assertIn("福贺久留美", kurumi.get_voice_anchor())
+
+        msg = Message({
+            "frontend": "onebot",
+            "context": {"group_id": "1064595974", "group_name": "基金群", "user_id": "12345", "user_name": "韭菜", "message_id": "m1"},
+            "request": {"command": "", "args": "看看黄金", "imgs": [], "raw_message": "看看黄金"},
+        })
+        static_sys, ephemeral_ctx = build_prompt_parts(msg, state, model_name="gpt-5.4", max_steps=10, tools=[])
+        self.assertNotIn("【投资免责声明】", static_sys)
+        self.assertIn("【本轮人格口吻锚点", ephemeral_ctx)
+        self.assertIn("福贺久留美", ephemeral_ctx)
+        self.assertIn(kurumi.get_voice_anchor(), ephemeral_ctx)
+
 
 if __name__ == "__main__":
     unittest.main()

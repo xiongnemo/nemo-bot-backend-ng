@@ -32,7 +32,7 @@ class DummyResp:
 
 
 class DummyClient:
-    def chat(self, model, messages, system):
+    def chat(self, model, messages, system, **kwargs):
         return DummyResp()
 
 

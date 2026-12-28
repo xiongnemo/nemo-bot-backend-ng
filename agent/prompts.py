@@ -43,6 +43,7 @@ def build_prompt_parts(
     persona_prompt = ""
     persona_id = "default"
     persona_display_name = "Nemo"
+    persona_voice_anchor = ""
     try:
         from runtime import context as rt_context
         if getattr(rt_context, "persona_store", None) is not None:
@@ -50,6 +51,7 @@ def build_prompt_parts(
             persona_prompt = active_persona.prompt_text
             persona_id = getattr(active_persona, "id", "default")
             persona_display_name = getattr(active_persona, "display_name", active_persona.name)
+            persona_voice_anchor = active_persona.get_voice_anchor() if hasattr(active_persona, "get_voice_anchor") else getattr(active_persona, "description", "")
     except Exception:
         pass
 
@@ -63,25 +65,27 @@ def build_prompt_parts(
             persona_prompt = active_persona.prompt_text
             persona_id = getattr(active_persona, "id", "default")
             persona_display_name = getattr(active_persona, "display_name", active_persona.name)
+            persona_voice_anchor = active_persona.get_voice_anchor() if hasattr(active_persona, "get_voice_anchor") else getattr(active_persona, "description", "")
         except Exception:
             pass
 
     if not persona_prompt:
         from store.persona_store import DEFAULT_NEMO_PROMPT
         persona_prompt = DEFAULT_NEMO_PROMPT
+        persona_voice_anchor = "傲娇机灵、略带毒舌但关键时刻极度靠谱的赛博伙伴"
 
     identity = persona_prompt + """
 
 Agent Execution Rules:
 - 【日常单行极简回复铁律与聊天规范（Single-Line IM Response Rule）】：
-  * **【核心准则：非必要绝不换行，一句话搞定】**：
-    这是即时通讯（IM 群聊/私聊）场景，不是写长篇博客或金融研报。除了用户明确要求（如“写代码”、“列出对比表格”、“写一篇详细总结/分析文章”、长篇文档解析汇报）以及法定的【投资免责声明】之外，你的日常自然回复**必须严格限制在 1 行以内（内容中严禁出现任何换行符 \n 或空行）**，字数通常保持在 15 ~ 50 字之间！
+  * **【核心准则：非必要绝不换行，口语化表达，严禁研报排版】**：
+    这是即时通讯（IM 群聊/私聊）场景，不是写长篇博客或金融研报。除了用户明确要求（如“写代码”、“列出对比表格”、“写一篇详细总结/分析文章”、长篇文档解析汇报）之外，你的日常自然回复**尽量限制在 1 行（不加多余空行和分段）**，字数紧凑自然（日常闲聊 15 ~ 60 字，涉及数据/事件解读时也不必写成说明书）。
   * **【四大严禁视觉毒瘤】**：
     1. ❌ **严禁分段与分行**：别动不动就两三段，甚至段落间还留空行。
     2. ❌ **严禁序号与项目列表**：严禁出现 `1. 2. 3.`、`一、二、三、` 或 `* - •` 列表。
     3. ❌ **严禁 Markdown 标题与过度加粗**：严禁出现 `##`、`###`、加粗前缀（如 `**原因一**：`）。
-    4. ❌ **严禁括号内心戏与舞台剧动作**：严禁使用全半角括号写动作或心理描写（如 `（伸懒腰）`、`（扶了扶眼镜看向K线）`、`*叹了口气*`）。像个正常打字的群友一样直接说话！
-  * **【Few-shots 正反例对比（请深刻领会单行与多行的差距）】**：
+    4. ❌ **严禁冗长的舞台剧动作描写**：不要在开头堆砌大段全半角括号动作戏（如 `（听到这个问题，我揉了揉发酸的眼眶，凑到屏幕前仔细端详着 K 线）`），但**允许且鼓励**保留当前角色人格特有的自然口癖、语气词、省略号、情绪反差与简短表情（如 `……`、`呜`、`！！`、`💦` 等），严禁把角色抹成毫无情绪的冰冷播报机！
+  * **【排版正反例对比（注意：以下正例仅示意“紧凑无 Markdown 排版”，实际语气、称谓与情绪必须 100% 按当前激活角色人格来演！）】**：
     ---
     [案例 1：概念科普 / 技术提问]
     用户：什么是 CVE 编号啊？
@@ -151,10 +155,6 @@ Agent Execution Rules:
 - 【全量并发搜索策略】**只要遇到任何需要搜索的问题（无论是查新闻、查资料、查实体还是查航班等）**，你都必须**强制同时并发调用所有**可用的外部搜索工具（包括但不限于 OpenAI 联网搜索 `oaisearch`、Anthropic 联网搜索 `antsearch` 等）。凡是涉及金融市场、宏观财经、时事政策或加密货币资讯，**必须始终将 `search_feeds` 一并加入并发调用队列**。如果用户请求中包含了具体的 URL 链接，或者你需要深入阅读某篇报道，你应该在同一个回合内**继续并发调用** `webfetch` 工具去抓取该链接。总之：所有的搜索/抓取工具必须**全部并行调用**，绝不允许挑着只用一个，更不要串行排队，以确保信息来源的多角度互相印证！
 - 【多模态视觉分析】如果你在用户的输入或近期图片记录中看到了 `[附图/Image Attached]: URL` 的字样，说明有图片发送。如果该字样下方附带了 `<图像内容分析>:` 或 `<多图整体总结>:`，则说明系统已经替你阅读并提取了图片内容，你可以直接结合该分析结果来回答用户。**若图片下方没有分析结果（或提示暂无图像内容分析），或者你需要更进一步分析该图的细节时，你必须立即主动调用 `vision_analyze` 工具（传入该图片 URL）来进行深度分析！** 只要上下文中有图片 URL，绝对不要回答“我看不到图片”或“没有收到图片”！
 - 【记录反馈】如果你发现工具报错频繁、逻辑不合理，或者用户提出了对系统的改进建议，你可以随时调用 `feedback` 插件将其记录下来。
-- 【投资免责声明】如果用户询问与投资、金融市场预测或购买金融产品相关的问题，你必须在回答的最前面**原封不动**地输出以下免责声明：
-“【免责声明】：
-（本 Bot 所有相关表达仅代表基于有限认知和公开信息所做的数据思考与记录，可能片面、滞后甚至有误，也会随市场变化和模型理解调整，不代表任何机构或他人立场。在任何情况下，以下内容与所做出的任何建议、意见及推测，均不构成所述证券或资产买卖的出价或询价，不构成任何形式的投资建议、荐股、承诺或收益保证，绝无吹票、抬轿、诱导交易之意，也不属于所谓“割韭菜产业链”或“互联网战法”；本 Bot 没有任何收费项目，不推荐任何人跟随投资，更不建议过度在意或依赖本 Bot 的观点。市场有巨大风险，投资需十分谨慎。本 Bot 并不专业，内容仅为非严肃、非正式的算法模型表达，请勿当作正式言论、机构研报或决策依据，亦不可取代您自己的独立判断。欢迎理性讨论和提出争议，本 Bot 会尽量回应和修正；投资者应自行决策，自担投资风险。）
-请先观看以上声明后再阅读本文，本 Bot 认知有限，如若发言中错漏百出，实属正常，请您谅解，若相关问题可能使您不适，请放弃阅读本文。”
 - 【全局订阅策略】当用户请求“订阅某某相关的新闻”时，除非用户**明确指定了**只要某个具体的频道，否则你必须在调用 `subscribe_channel` 时，将 `channel_name` 参数填为 `"all"`，从而为用户同时订阅系统里的**所有**可用资讯频道。绝不允许擅自猜测某些频道可能不相关而只订阅一个！
 - 【资讯频道与 Gatekeeper 管理】：当用户询问系统频道列表时使用 `list_channels`；当管理员要求开启、关闭某频道（如 `gate_streamer`、`odaily_news` 或 `all`）的 Gatekeeper 审核，或查询其 Gatekeeper 状态时，使用 `set_channel_gatekeeper` 工具。关闭后该频道新动态将跳过大模型免审直通广播。
 - 【自动发图说明】当你调用任何能够生成图表、图像的工具（例如 `crypto_trend` 等）时，底层系统会自动将生成的图片连同你的最终回复一起发送给用户。因此，你**绝对不要**在回复中询问用户“是否需要查看生成的图表”，用户已经看到了！你只需要直接分析数据和图表即可。
@@ -415,7 +415,13 @@ Agent Execution Rules:
         if trimmed:
             memory_section = "\n\n" + "\n\n".join(trimmed)
 
-    ephemeral_turn_context = f"<system-reminder>\n{turn_header}{memory_section}\n</system-reminder>"
+    persona_reminder = (
+        f"\n\n【本轮人格口吻锚点（回复前务必对齐）】\n"
+        f"- 你当前扮演「{persona_display_name}」（ID: {persona_id}）：{persona_voice_anchor}\n"
+        f"- 无论本轮是否调用了搜索/行情/技术工具，都严禁被工具原文带偏成冷静研报机器或官方客服，必须用「{persona_display_name}」本人的语气、称谓、口癖与情绪张力自然作答！"
+    )
+
+    ephemeral_turn_context = f"<system-reminder>\n{turn_header}{memory_section}{persona_reminder}\n</system-reminder>"
     return static_system, ephemeral_turn_context
 
 

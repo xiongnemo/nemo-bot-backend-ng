@@ -35,8 +35,13 @@ class Persona:
     creator: str = ""
     avatar: str = ""
     is_default: bool = False
+    voice_anchor: str = ""
     prompt_text: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def get_voice_anchor(self) -> str:
+        """Return a concise 1-line tone/persona anchor for per-turn reminders."""
+        return (self.voice_anchor or self.description or self.display_name).strip()
 
 
 DEFAULT_NEMO_PROMPT = """You are nemo-bot, an advanced intelligent agent created by nemo.
@@ -153,6 +158,7 @@ class PersonaStore:
         creator = str(meta.get("creator") or "").strip()
         avatar = str(meta.get("avatar") or "").strip()
         is_default = bool(meta.get("default", False) or persona_id == "nemo")
+        voice_anchor = str(meta.get("voice_anchor") or "").strip()
 
         return Persona(
             id=persona_id,
@@ -162,6 +168,7 @@ class PersonaStore:
             creator=creator,
             avatar=avatar,
             is_default=is_default,
+            voice_anchor=voice_anchor,
             prompt_text=body,
             metadata=meta,
         )

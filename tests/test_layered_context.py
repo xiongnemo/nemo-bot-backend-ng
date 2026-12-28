@@ -457,6 +457,63 @@ class TestContextLoader(LayeredBase):
         self.assertEqual(len(lines), 1)
         self.assertIn("近期的消息", lines[0])
 
+    def test_historical_tool_rows_filtered_on_load_and_not_persisted_by_runner(self):
+        scope = "agent:onebot:group:g_tool_clean"
+        self.conv.append(scope, "user", "[韭菜 (ID: u1)]:\n看看新闻", metadata={"user_id": "u1"})
+        self.conv.append(scope, "assistant", "", metadata={"tool_calls": [{"id": "c1", "name": "search_feeds", "arguments": {}}]})
+        self.conv.append(scope, "tool", "HUGE RAW TOOL DUMP " * 200, metadata={"tool_call_id": "c1", "name": "search_feeds"})
+        self.conv.append(scope, "assistant", "前辈，刚查到快讯了！", metadata={"persona_id": "kurumi"})
+
+        loaded = load_weighted_history(self.conv, scope, "u1", is_group=True)
+        self.assertEqual([m.role for m in loaded], ["user", "assistant"])
+        self.assertNotIn("HUGE RAW TOOL DUMP", "\n".join(m.content or "" for m in loaded))
+        self.assertEqual(loaded[1].content, "前辈，刚查到快讯了！")
+
+        # Also verify DM scope filters legacy tool rows
+        dm_scope = "agent:onebot:dm:u1"
+        self.conv.append(dm_scope, "user", "hi")
+        self.conv.append(dm_scope, "assistant", "", metadata={"tool_calls": [{"id": "c2", "name": "oaisearch", "arguments": {}}]})
+        self.conv.append(dm_scope, "tool", "RAW DM TOOL OUTPUT", metadata={"tool_call_id": "c2", "name": "oaisearch"})
+        self.conv.append(dm_scope, "assistant", "hello")
+        dm_loaded = load_weighted_history(self.conv, dm_scope, "u1", is_group=False)
+        self.assertEqual([m.role for m in dm_loaded], ["user", "assistant"])
+
+        # Verify AgentRunner does not persist raw tool rows to ConversationStore
+        from agent.runner import AgentRunner
+        from agent.tool_registry import ToolRegistry
+        from agent.tool_executor import ToolExecutor
+        from nemollm.memory import ConversationMemory
+        from nemollm.types import ToolCall
+        from core.message import Message
+
+        registry = ToolRegistry()
+        executor = ToolExecutor(registry, None, self.state_store, mock.MagicMock())
+        executor.execute = mock.MagicMock(return_value={"result": "HUGE LIVE TOOL PAYLOAD " * 100})
+        runner = AgentRunner(ConversationMemory(self.conv), self.state_store, registry, executor)
+
+        r1 = mock.MagicMock(text="", tool_calls=[ToolCall(id="tc_live", name="search_feeds", arguments={"query": "gold"})])
+        r2 = mock.MagicMock(text="呜，金价又插针了前辈！", tool_calls=[])
+        mock_client = mock.MagicMock()
+        mock_client.chat.side_effect = [r1, r2]
+
+        with mock.patch("nemollm.registry.get_registry") as mock_get_reg:
+            mock_reg_inst = mock.MagicMock()
+            mock_reg_inst.get_models.return_value = [(mock_client, "gpt-5.4")]
+            mock_get_reg.return_value = mock_reg_inst
+
+            msg = Message({
+                "frontend": "onebot",
+                "context": {"group_id": "g_runner_no_tool", "user_id": "u1", "user_name": "韭菜", "message_id": "m_live"},
+                "request": {"command": "", "args": "黄金怎么了", "imgs": [], "raw_message": "黄金怎么了"},
+            })
+            actions = runner.run(msg, "黄金怎么了")
+            self.assertEqual(actions[0].text, "呜，金价又插针了前辈！")
+
+        saved_rows = self.conv.get_history("agent:onebot:group:g_runner_no_tool", max_turns=20)
+        self.assertEqual([r["role"] for r in saved_rows], ["user", "assistant"])
+        self.assertEqual(saved_rows[1]["content"], "呜，金价又插针了前辈！")
+        self.assertEqual(saved_rows[1]["metadata"].get("tools_used"), ["search_feeds"])
+
 
 if __name__ == "__main__":
     unittest.main()

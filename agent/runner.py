@@ -532,6 +532,11 @@ class AgentRunner:
             return [Action(kind="reply", text="[Nemo] 我想太久了，脑袋有点晕...")]
             
         # 4. Save to DB
+        # Persist only clean (user, final_assistant) turns — never store raw tool outputs or
+        # intermediate tool_call shells in long-term conversation history. Within the current turn,
+        # full tool outputs remain in `messages` for multi-step reasoning and intra-turn KV cache;
+        # across turns, omitting bulky stale tool dumps cuts token bloat by ~80%, prevents dry
+        # report/JSON style contamination of the active persona, and keeps history append-only.
         active_persona = None
         try:
             from runtime import context as rt_context
@@ -540,32 +545,27 @@ class AgentRunner:
         except Exception:
             pass
 
-        self.memory.store.append(scope_key, role="user", content=formatted_query, metadata={"user_id": uid})
-        for m in new_messages_for_db:
-            meta = {}
-            if m.tool_calls:
-                meta["tool_calls"] = [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in m.tool_calls]
-            if m.tool_call_id:
-                meta["tool_call_id"] = m.tool_call_id
-            if m.name:
-                meta["name"] = m.name
-            if m.role == "assistant" and active_persona:
-                meta["persona_id"] = active_persona.id
-                meta["persona_name"] = active_persona.name
-
-            content_to_save = str(m.content)
-
-            self.memory.store.append(
-                scope_key,
-                role=m.role,
-                content=content_to_save,
-                metadata=meta,
-            )
-            
         turn_tool_names = []
         for m in new_messages_for_db:
             for tc in (getattr(m, "tool_calls", None) or []):
                 turn_tool_names.append(tc.name)
+
+        self.memory.store.append(scope_key, role="user", content=formatted_query, metadata={"user_id": uid})
+
+        final_assistant_text = (resp.text or "").strip() if resp else ""
+        if final_assistant_text and final_assistant_text != "[NO_REPLY]" and "[NO_REPLY]" not in final_assistant_text:
+            meta: dict = {}
+            if active_persona:
+                meta["persona_id"] = active_persona.id
+                meta["persona_name"] = active_persona.name
+            if turn_tool_names:
+                meta["tools_used"] = list(dict.fromkeys(turn_tool_names))
+            self.memory.store.append(
+                scope_key,
+                role="assistant",
+                content=final_assistant_text,
+                metadata=meta,
+            )
 
         # L3: record this turn into the per-user thread and maybe compress
         try:
