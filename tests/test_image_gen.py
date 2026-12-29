@@ -48,8 +48,10 @@ def _make_msg(args: str, command: str = "画图", imgs: list[str] | None = None,
 FAKE_LLM_CFG = {
     "llm": {
         "timeout": 300,
-        "image_gen_model": "nemo-axonhub-openai:gpt-image-2.5-sunburst",
-        "image_gen_fallback_model": "nemo-axonhub-openai:gpt-image-2.5-flare",
+        "image_gen_model": [
+            "nemo-axonhub-openai:gpt-image-2.6-sunburst",
+            "nemo-axonhub-openai:gpt-image-2.5-sunburst",
+        ],
         "providers": {
             "nemo-axonhub-openai-api": {
                 "type": "openai",
@@ -72,13 +74,13 @@ class TestImageGenPlugin(unittest.TestCase):
             targets = image_gen._resolve_targets()
             self.assertEqual(len(targets), 2)
             self.assertEqual(targets[0][0], "nemo-axonhub-openai")
-            self.assertEqual(targets[0][3], "gpt-image-2.5-sunburst")
-            self.assertEqual(targets[1][3], "gpt-image-2.5-flare")
+            self.assertEqual(targets[0][3], "gpt-image-2.6-sunburst")
+            self.assertEqual(targets[1][3], "gpt-image-2.5-sunburst")
 
-            # Fast mode flips flare ahead of sunburst
+            # Fast mode puts flare first while preserving 2.6-sunburst fallback
             fast_targets = image_gen._resolve_targets(fast=True)
-            self.assertEqual(fast_targets[0][3], "gpt-image-2.5-flare")
-            self.assertEqual(fast_targets[1][3], "gpt-image-2.5-sunburst")
+            self.assertEqual(fast_targets[0][3], "gpt-image-2.6-flare")
+            self.assertEqual(fast_targets[1][3], "gpt-image-2.6-sunburst")
 
         # Even if image_gen_model omits provider prefix, never picks *-api provider when non-api exists
         cfg_no_prefix = {
@@ -149,14 +151,14 @@ class TestImageGenPlugin(unittest.TestCase):
         second_json = mock_post.call_args_list[1].kwargs["json"]
         # Must NOT send stream=True to AxonHub images endpoint!
         self.assertNotIn("stream", first_json)
-        self.assertEqual(first_json["model"], "gpt-image-2.5-sunburst")
-        self.assertEqual(second_json["model"], "gpt-image-2.5-flare")
+        self.assertEqual(first_json["model"], "gpt-image-2.6-sunburst")
+        self.assertEqual(second_json["model"], "gpt-image-2.5-sunburst")
         self.assertEqual(mock_post.call_args_list[0].kwargs["headers"]["Authorization"], "Bearer relay-key-ok")
 
         self.assertEqual(len(replies), 1)
         photo_path = replies[0]["photo_url"]
         self.assertTrue(os.path.isfile(photo_path))
-        self.assertEqual(msg.payload["model"], "gpt-image-2.5-flare")
+        self.assertEqual(msg.payload["model"], "gpt-image-2.5-sunburst")
         self.assertEqual(msg.payload["mode"], "generate")
         os.unlink(photo_path)
 
@@ -183,7 +185,7 @@ class TestImageGenPlugin(unittest.TestCase):
             self.assertEqual(mock_post.call_count, 1)
             called_url = mock_post.call_args.args[0]
             self.assertTrue(called_url.endswith("/v1/images/edits"))
-            self.assertEqual(mock_post.call_args.kwargs["data"]["model"], "gpt-image-2.5-sunburst")
+            self.assertEqual(mock_post.call_args.kwargs["data"]["model"], "gpt-image-2.6-sunburst")
             self.assertEqual(msg.payload["mode"], "edit")
             photo_path = replies[0]["photo_url"]
             self.assertTrue(os.path.isfile(photo_path))
@@ -253,6 +255,30 @@ class TestImageGenPlugin(unittest.TestCase):
         res = entry.builtin_executor({}, None)
         self.assertIn("黄金五段式", res["result"])
         self.assertIn("Surgical Edit", res["result"])
+
+    @patch("plugins.image_gen.requests.post")
+    def test_fast_mode_403_falls_back_to_26_sunburst_and_no_pruning_constant(self, mock_post):
+        self.assertFalse(hasattr(image_gen, "MAX_CACHED_IMAGES"))
+        out_b64 = base64.b64encode(_png_bytes(64, 64)).decode("utf-8")
+        resp_403 = MagicMock()
+        resp_403.status_code = 403
+        resp_403.text = "Image generation is not enabled for this group"
+        resp_403.raise_for_status.side_effect = requests.HTTPError("403", response=resp_403)
+        resp_ok = MagicMock()
+        resp_ok.status_code = 200
+        resp_ok.json.return_value = {"data": [{"b64_json": out_b64, "size": "1024x1024"}]}
+        mock_post.side_effect = [resp_403, resp_ok]
+
+        with patch.object(image_gen, "backend_config", FAKE_LLM_CFG):
+            msg, replies = _make_msg("--flare 橘猫")
+            image_gen.bot_execute(msg, {})
+
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(mock_post.call_args_list[0].kwargs["json"]["model"], "gpt-image-2.6-flare")
+        self.assertEqual(mock_post.call_args_list[1].kwargs["json"]["model"], "gpt-image-2.6-sunburst")
+        photo_path = replies[0]["photo_url"]
+        self.assertTrue(os.path.isfile(photo_path))
+        os.unlink(photo_path)
 
 
 if __name__ == "__main__":

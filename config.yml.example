@@ -29,8 +29,9 @@ llm:
   # oaisearch_fallback_model: gpt-6.2-sol
   antsearch_model: claude-haiku-5-5
   # antsearch_fallback_model: claude-sonnet-5-5
-  image_gen_model: nemo-axonhub-openai:gpt-image-2.5-sunburst
-  image_gen_fallback_model: nemo-axonhub-openai:gpt-image-2.5-flare
+  image_gen_model:
+    - nemo-axonhub-openai:gpt-image-2.6-sunburst
+    - nemo-axonhub-openai:gpt-image-2.5-sunburst
   models:
   - nemo-axonhub-openai:mimo-v2.5-pro
   - nemo-axonhub-openai:gpt-5.6-sol

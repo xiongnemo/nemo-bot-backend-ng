@@ -4,8 +4,8 @@ AI Image Generation & Editing Plugin (plugins/image_gen.py)
 Calls AxonHub's OpenAI-compatible native image endpoints
 (`/v1/images/generations` for text-to-image and `/v1/images/edits` for
 image-to-image editing) using the non-API relay provider
-(`nemo-axonhub-openai:gpt-image-2.5-sunburst` by default, with optional
-`gpt-image-2.5-flare` fallback).
+(`nemo-axonhub-openai:gpt-image-2.6-sunburst` by default, with fallback to
+`gpt-image-2.5-sunburst`).
 
 Note: AxonHub does NOT support SSE streaming on `/v1/images/*`; all requests
 are explicitly non-streaming.
@@ -48,13 +48,13 @@ logger = logging.getLogger(__name__)
 _name = "AI 生图 / 改图"
 _command = ["draw", "imagine", "imgen", "画图", "生图", "改图"]
 _require_space = True
-_man = """使用 AI 生图模型（默认 gpt-image-2.5-sunburst，兼容 2.6）进行文生图或带参考图改图。
+_man = """使用 AI 生图模型（默认 gpt-image-2.6-sunburst）进行文生图或带参考图改图。
 用法: {0} [--size auto|1024x1024|1536x1024|1024x1536|宽x高] [--quality low|medium|high|xhigh|max] [--complexity low|medium|high] [--bg transparent] [--format png|jpeg|webp|gif] [--flare] <画面描述>
 例如: {0} 一只戴眼镜盯盘看K线的橘猫，赛博朋克风格
 例如: 改图 把背景换成富士山樱花（随消息附带图片即可自动进入图生图编辑模式）
 """
 _tool_description = (
-    "使用 AI 生图模型（默认 gpt-image-2.5-sunburst，兼容 2.6）根据文字描述生成图片（文生图），"
+    "使用 AI 生图模型（默认 gpt-image-2.6-sunburst）根据文字描述生成图片（文生图），"
     "或基于用户/上下文中的参考图片进行二次创作与局部修改（图生图/改图）。"
     "当遇到复杂排版、含精确中文字体的海报、信息图、UI原型、商业摄影、多格分镜或精准多图参考改图时，"
     "强烈建议先调用 `skill_gpt_image_prompting` 加载 GPT-Image 2.5/2.6 提示词与参数工程规范，再调用本工具出图。"
@@ -106,8 +106,8 @@ _parameters = {
 _enabled = 1
 
 DEFAULT_PROVIDER = "nemo-axonhub-openai"
-DEFAULT_MODEL = "gpt-image-2.5-sunburst"
-DEFAULT_FALLBACK_MODEL = "gpt-image-2.5-flare"
+DEFAULT_MODEL = "gpt-image-2.6-sunburst"
+DEFAULT_FALLBACK_MODEL = "gpt-image-2.5-sunburst"
 
 VALID_SIZES = {"auto", "1024x1024", "1536x1024", "1024x1536"}
 CUSTOM_SIZE_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
@@ -116,7 +116,6 @@ VALID_COMPLEXITIES = {"low", "medium", "high"}
 VALID_BACKGROUNDS = {"auto", "transparent", "opaque"}
 VALID_OUTPUT_FORMATS = {"png", "jpeg", "webp", "gif"}
 MAX_REF_IMAGES = 4
-MAX_CACHED_IMAGES = 200
 REF_IMAGE_MAX_DIM = 1536
 
 
@@ -164,28 +163,39 @@ def _resolve_targets(config: dict | None = None, *, fast: bool = False) -> list[
 
     default_provider = str(cfg.get("provider") or _pick_default_provider(providers)).strip()
 
-    primary_spec = str(
-        cfg.get("model")
-        or llm_cfg.get("image_gen_model")
-        or DEFAULT_MODEL
-    ).strip()
+    raw_primary = cfg.get("model") if "model" in cfg else llm_cfg.get("image_gen_model")
+    specs: list[str] = []
+    if isinstance(raw_primary, list):
+        specs.extend(str(s).strip() for s in raw_primary if str(s).strip())
+    elif raw_primary:
+        specs.append(str(raw_primary).strip())
+    else:
+        specs.append(DEFAULT_MODEL)
 
     if "fallback_model" in cfg:
-        fallback_spec = str(cfg.get("fallback_model") or "").strip()
+        raw_fb = cfg.get("fallback_model")
     elif "image_gen_fallback_model" in llm_cfg:
-        fallback_spec = str(llm_cfg.get("image_gen_fallback_model") or "").strip()
+        raw_fb = llm_cfg.get("image_gen_fallback_model")
+    elif not isinstance(raw_primary, list):
+        raw_fb = DEFAULT_FALLBACK_MODEL
     else:
-        fallback_spec = DEFAULT_FALLBACK_MODEL
+        raw_fb = ""
 
-    specs = [primary_spec]
-    if fallback_spec and fallback_spec != primary_spec:
-        specs.append(fallback_spec)
+    if isinstance(raw_fb, list):
+        specs.extend(str(s).strip() for s in raw_fb if str(s).strip())
+    elif raw_fb and str(raw_fb).strip():
+        specs.append(str(raw_fb).strip())
 
-    if fast and len(specs) > 1:
-        specs = [specs[1], specs[0]]
-    elif fast and "sunburst" in primary_spec.lower():
-        flare_spec = re.sub(r"sunburst", "flare", primary_spec, flags=re.IGNORECASE)
-        specs = [flare_spec, primary_spec]
+    # Deduplicate while preserving order
+    specs = list(dict.fromkeys(specs))
+
+    if fast and specs:
+        flare_candidates = [s for s in specs if "flare" in s.lower()]
+        if flare_candidates:
+            specs = flare_candidates + [s for s in specs if s not in flare_candidates]
+        elif "sunburst" in specs[0].lower():
+            flare_spec = re.sub(r"sunburst", "flare", specs[0], flags=re.IGNORECASE)
+            specs = [flare_spec] + specs
 
     targets: list[tuple[str, str, str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -313,7 +323,7 @@ def _is_retryable_error(exc: Exception) -> bool:
         return True
     if isinstance(exc, requests.HTTPError):
         status = exc.response.status_code if exc.response is not None else 502
-        return status == 429 or status >= 500
+        return status in (403, 429) or status >= 500
     return False
 
 
@@ -365,7 +375,7 @@ def _extract_image_bytes(resp_json: dict[str, Any], timeout: float = 30.0) -> tu
 
 
 def _save_generated_image(raw_bytes: bytes, ext: str = ".png") -> str:
-    """Persist generated image under `data/generated_images/` and opportunistically prune old files."""
+    """Persist generated image under `data/generated_images/` without automatic pruning."""
     out_dir = os.path.join(os.getcwd(), "data", "generated_images")
     os.makedirs(out_dir, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -373,24 +383,6 @@ def _save_generated_image(raw_bytes: bytes, ext: str = ".png") -> str:
     fpath = os.path.abspath(os.path.join(out_dir, fname))
     with open(fpath, "wb") as f:
         f.write(raw_bytes)
-
-    # Opportunistic retention cleanup so disk doesn't grow unbounded
-    try:
-        entries = [
-            os.path.join(out_dir, n)
-            for n in os.listdir(out_dir)
-            if os.path.isfile(os.path.join(out_dir, n))
-        ]
-        if len(entries) > MAX_CACHED_IMAGES:
-            entries.sort(key=lambda p: os.path.getmtime(p))
-            for stale in entries[: len(entries) - MAX_CACHED_IMAGES]:
-                try:
-                    os.unlink(stale)
-                except OSError:
-                    pass
-    except Exception:
-        pass
-
     return fpath
 
 
