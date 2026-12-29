@@ -26,15 +26,62 @@ logger = logging.getLogger(__name__)
 SPEAKER_RE = re.compile(r"^\[(.+?) \(ID: ([^)]+)\)")
 
 DEFAULTS = {
+    "mode": "chronological",
     "raw_turns": 60,
+    # Chronological strided window (KV-cache friendly across speakers)
+    "group_min_turns": 5,
+    "group_stride": 5,
+    "dm_min_turns": 6,
+    "dm_stride": 6,
+    "max_hist_msg_chars": 1200,
+    # Legacy speaker-weighted knobs (used only when mode="speaker_weighted" or explicitly passed)
     "own_turns": 15,
     "other_turns_verbatim": 5,
     "collapse_max_items": 8,
     "collapse_head_chars": 40,
 }
 
+_SPEAKER_WEIGHTED_KEYS = frozenset({
+    "own_turns", "other_turns_verbatim", "collapse_max_items", "collapse_head_chars"
+})
 
-def _to_chat_message(d: dict, current_persona: Any | None = None, switched_at: float = 0.0) -> ChatMessage:
+
+def _strided_keep_count(total_turns: int, min_turns: int, stride: int) -> int:
+    """Compute a chunk-anchored window length in `[min_turns + 1, min_turns + stride]`.
+
+    Keeping the starting turn fixed across `stride` consecutive turns preserves a
+    byte-identical append-only KV-cache prefix across speakers for (stride-1)/stride
+    of all turns while keeping history tightly bounded.
+    """
+    if total_turns <= 0:
+        return 0
+    max_window = min_turns + max(1, stride)
+    if total_turns <= max_window:
+        return total_turns
+    return min_turns + ((total_turns - min_turns - 1) % max(1, stride)) + 1
+
+
+def _count_total_user_turns(conv_store, scope_key: str, fallback: int) -> int:
+    try:
+        db = getattr(conv_store, "db", None)
+        if db is not None:
+            row = db.get_conn().execute(
+                "SELECT COUNT(*) FROM conversations WHERE scope_key = ? AND role = 'user'",
+                (scope_key,),
+            ).fetchone()
+            if row and row[0] is not None:
+                return int(row[0])
+    except Exception:
+        pass
+    return fallback
+
+
+def _to_chat_message(
+    d: dict,
+    current_persona: Any | None = None,
+    switched_at: float = 0.0,
+    max_chars: int = 0,
+) -> ChatMessage:
     meta = d.get("metadata") or {}
     tc_data = meta.get("tool_calls")
     tcs = None
@@ -44,6 +91,10 @@ def _to_chat_message(d: dict, current_persona: Any | None = None, switched_at: f
 
     content = d.get("content") or ""
     role = d.get("role")
+
+    if max_chars and len(content) > max_chars:
+        omitted = len(content) - max_chars
+        content = content[:max_chars].rstrip() + f"…[历史消息已省略 {omitted} 字]"
 
     # If this is an assistant message, check if it belongs to a past/different persona
     if role == "assistant" and current_persona and content:
@@ -133,8 +184,15 @@ def load_weighted_history(conv_store, scope_key: str, current_uid: str,
                           is_group: bool, cfg: dict | None = None,
                           state_store: Any | None = None) -> list[ChatMessage]:
     c = dict(DEFAULTS)
+    explicit_weighted = False
     if cfg:
         c.update({k: v for k, v in cfg.items() if k in DEFAULTS})
+        if cfg.get("mode") == "speaker_weighted" or (
+            "mode" not in cfg and any(k in cfg for k in _SPEAKER_WEIGHTED_KEYS)
+        ):
+            explicit_weighted = True
+
+    max_msg_chars = int(c.get("max_hist_msg_chars", 1200))
 
     current_persona = None
     switched_at = 0.0
@@ -150,9 +208,37 @@ def load_weighted_history(conv_store, scope_key: str, current_uid: str,
         pass
 
     if not is_group:
-        history = _filter_historical_tool_rows(conv_store.get_history(scope_key, max_turns=30))
-        return [_to_chat_message(d, current_persona, switched_at) for d in history]
+        dm_min = int(c["dm_min_turns"])
+        dm_stride = int(c["dm_stride"])
+        dm_max_rows = (dm_min + dm_stride) * 2 + 8
+        history = _filter_historical_tool_rows(conv_store.get_history(scope_key, max_turns=dm_max_rows))
+        turns = _split_turns(history)
+        total_turns = _count_total_user_turns(conv_store, scope_key, fallback=len(turns))
+        keep_n = _strided_keep_count(total_turns, dm_min, dm_stride)
+        selected_turns = turns[-keep_n:] if keep_n > 0 else []
+        return [
+            _to_chat_message(row, current_persona, switched_at, max_chars=max_msg_chars)
+            for turn in selected_turns
+            for row in turn
+        ]
 
+    # Default group mode: speaker-independent strided chronological window for cross-speaker KV-cache hits
+    if not explicit_weighted:
+        g_min = int(c["group_min_turns"])
+        g_stride = int(c["group_stride"])
+        g_max_rows = (g_min + g_stride) * 2 + 12
+        history = _filter_historical_tool_rows(conv_store.get_history(scope_key, max_turns=g_max_rows))
+        turns = _split_turns(history)
+        total_turns = _count_total_user_turns(conv_store, scope_key, fallback=len(turns))
+        keep_n = _strided_keep_count(total_turns, g_min, g_stride)
+        selected_turns = turns[-keep_n:] if keep_n > 0 else []
+        return [
+            _to_chat_message(row, current_persona, switched_at, max_chars=max_msg_chars)
+            for turn in selected_turns
+            for row in turn
+        ]
+
+    # Legacy speaker-weighted mode (opt-in via cfg)
     history = _filter_historical_tool_rows(conv_store.get_history(scope_key, max_turns=int(c["raw_turns"])))
     turns = _split_turns(history)
 
@@ -196,7 +282,7 @@ def load_weighted_history(conv_store, scope_key: str, current_uid: str,
     for i, turn in enumerate(turns):
         if i in keep:
             for row in turn:
-                messages.append(_to_chat_message(row, current_persona, switched_at))
+                messages.append(_to_chat_message(row, current_persona, switched_at, max_chars=max_msg_chars))
     return messages
 
 
@@ -238,7 +324,7 @@ def load_interturn_chatter(
     scope_key: str,
     current_msg_id: str = "",
     current_ts: float | None = None,
-    max_messages: int = 30,
+    max_messages: int = 15,
     max_lookback_seconds: float = 7200.0,
 ) -> list[str]:
     """Retrieve raw group messages between the previous agent interaction and current message.
@@ -331,7 +417,7 @@ def load_interturn_chatter(
     return lines
 
 
-def trim_memory_blocks(blocks: list[tuple[int, str]], budget_chars: int = 6000) -> list[str]:
+def trim_memory_blocks(blocks: list[tuple[int, str]], budget_chars: int = 3500) -> list[str]:
     """Keep blocks under a total char budget; lower priority number = kept first.
 
     Original relative order is preserved in the output. When the budget runs

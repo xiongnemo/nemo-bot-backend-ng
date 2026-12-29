@@ -1390,9 +1390,77 @@ def get_feed_by_id_executor(args: dict, msg: Message, sender: Sender = None) -> 
     except Exception as e:
         return {"error": str(e)}
 
+TOOL_SEARCH_DEF = ToolDefinition(
+    name="tool_search",
+    description=(
+        "按需加载【扩展工具目录】中延迟工具的完整参数 Schema。"
+        "当你需要使用尚未在当前工具列表中的工具（如生图、股票、汇率、天气、好感查询、订阅管理、定时任务、管理员运维等）时，"
+        "请先调用本工具加载，下一回合即可直接调用。"
+        "支持：1) 精确加载 'select:工具1,工具2'（推荐，一次可加载多个）；2) 关键词搜索如 '汇率'、'生图 提示词'、'定时提醒'。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "精确加载用 'select:工具名1,工具名2'，或输入中英文关键词检索相关工具。",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "关键词检索最多返回的工具数量（默认 5，上限 8）。",
+            },
+        },
+        "required": ["query"],
+    },
+)
+
+
+def tool_search_executor(args: dict, msg: Message, registry) -> dict:
+    query = str(args.get("query") or "").strip()
+    max_results = int(args.get("max_results") or 5)
+    if not query:
+        return {"error": "请提供 query 参数（例如 'select:image_gen,skill_gpt_image_prompting' 或关键词 '汇率'）。"}
+
+    matched, denied = registry.search_deferred_tools_with_meta(
+        query=query,
+        frontend=msg.frontend,
+        user_id=msg.context.user_id,
+        max_results=max_results,
+    )
+
+    loaded_summary = []
+    loaded_names = []
+    for defn in matched:
+        loaded_names.append(defn.name)
+        first_line = (defn.description or "").strip().splitlines()[0] if defn.description else ""
+        loaded_summary.append({
+            "name": defn.name,
+            "summary": first_line[:140],
+            "required": (defn.parameters or {}).get("required", []),
+        })
+
+    result: dict = {
+        "loaded": loaded_summary,
+        "_loaded_tool_names": loaded_names,
+    }
+    if loaded_names:
+        result["hint"] = "以上工具的完整参数 Schema 已加载至当前会话工具列表，下一轮可直接调用。"
+    else:
+        result["hint"] = "未找到匹配的可加载工具，请核对【扩展工具目录】中的工具名或换个关键词重试。"
+    if denied:
+        result["denied_superuser_only"] = denied
+        result["permission_note"] = "部分请求的工具仅限超级管理员使用，当前用户无权加载。"
+    return result
+
+
 def register_builtin_tools(registry, message_store: MessageStore, state_store: StateStore, scheduler=None):
     """Register all builtin tools with injected dependencies."""
-    
+
+    registry.register_builtin(
+        TOOL_SEARCH_DEF,
+        lambda args, msg, sender: tool_search_executor(args, msg, registry),
+    )
+
     registry.register_builtin(
         SPAWN_SUBAGENT_DEF,
         lambda args, msg, sender: spawn_subagent_executor(args, msg, sender, scheduler),

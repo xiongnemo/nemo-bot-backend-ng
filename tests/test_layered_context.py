@@ -193,6 +193,40 @@ class TestContextLoader(LayeredBase):
         # collapse block comes first
         self.assertIn("前情提要", msgs[0].content)
 
+    def test_group_chronological_strided_window_is_speaker_independent_and_cache_friendly(self):
+        scope = "agent:onebot:group:g_chrono"
+        # Append 15 turns from rotating speakers A, B, C
+        for i in range(1, 16):
+            uid = ["A", "B", "C"][i % 3]
+            self._add_turn(scope, uid, f"群友{uid}", f"第{i}轮发言", f"第{i}轮回复")
+
+        # Default mode (cfg={}) MUST return identical history for Speaker A and Speaker B
+        msgs_a = load_weighted_history(self.conv, scope, "A", is_group=True)
+        msgs_b = load_weighted_history(self.conv, scope, "B", is_group=True)
+        self.assertEqual([m.content for m in msgs_a], [m.content for m in msgs_b])
+        # With min_turns=5, stride=5 and total=15 -> keep 10 turns (#6..#15) = 20 msgs
+        self.assertEqual(len(msgs_a), 20)
+        self.assertIn("第6轮发言", msgs_a[0].content)
+        self.assertIn("第15轮回复", msgs_a[-1].content)
+
+        # Turn 16 rolls forward cleanly by stride=5 -> keeps 6 turns (#11..#16) = 12 msgs
+        self._add_turn(scope, "A", "群友A", "第16轮发言", "第16轮回复")
+        msgs_16 = load_weighted_history(self.conv, scope, "B", is_group=True)
+        self.assertEqual(len(msgs_16), 12)
+        self.assertIn("第11轮发言", msgs_16[0].content)
+
+        # Turns 17 & 18 keep exact same starting anchor (#11) -> append-only prefix cache hit!
+        self._add_turn(scope, "C", "群友C", "第17轮发言", "第17轮回复")
+        msgs_17 = load_weighted_history(self.conv, scope, "A", is_group=True)
+        self.assertEqual(len(msgs_17), 14)
+        self.assertEqual([m.content for m in msgs_17[:12]], [m.content for m in msgs_16])
+
+        # Oversized single historical row is safely capped on load
+        self._add_turn(scope, "A", "群友A", "X" * 3000, "ok")
+        msgs_18 = load_weighted_history(self.conv, scope, "A", is_group=True)
+        self.assertLess(len(msgs_18[-2].content), 1300)
+        self.assertIn("历史消息已省略", msgs_18[-2].content)
+
     def test_legacy_rows_without_metadata(self):
         scope = "agent:onebot:group:g2"
         self.conv.append(scope, "user", "[老王 (ID: W1)]:\n老王的问题")

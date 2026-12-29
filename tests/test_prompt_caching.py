@@ -320,6 +320,178 @@ class TestPromptCachingArchitecture(unittest.TestCase):
         self.assertIn("福贺久留美", ephemeral_ctx)
         self.assertIn(kurumi.get_voice_anchor(), ephemeral_ctx)
 
+    @patch("agent.prompts.get_superusers", return_value=["999000"])
+    def test_static_system_prompt_is_byte_identical_between_normal_user_and_superuser(self, _mock_su):
+        store = MagicMock()
+        store.get.return_value = []
+        store.list_all.return_value = {}
+
+        msg_norm = _make_msg("10001", "Alice")
+        msg_su = _make_msg("999000", "NemoAdmin")
+
+        static_norm, eph_norm = build_prompt_parts(
+            msg_norm, store, model_name="gpt-5.4", max_steps=10, tools=[], deferred_tools_catalog="- 扩展: weather(天气)"
+        )
+        static_su, eph_su = build_prompt_parts(
+            msg_su, store, model_name="gpt-5.4", max_steps=10, tools=[], deferred_tools_catalog="- 扩展: weather(天气)"
+        )
+
+        # Normal users and superusers MUST share 100% byte-identical static_system for KV-cache hits
+        self.assertEqual(static_norm, static_su)
+        self.assertIn("扩展工具目录", static_norm)
+        # Privilege tier lives strictly inside ephemeral <system-reminder>
+        self.assertIn("普通用户", eph_norm)
+        self.assertIn("超级管理员", eph_su)
+
+    @patch("agent.tool_registry.is_superuser", side_effect=lambda fe, uid: str(uid) == "999000")
+    def test_tool_search_deferred_loading_and_superuser_enforcement(self, _mock_su):
+        from agent.builtin_tools import register_builtin_tools
+        from agent.superuser_tools import register_superuser_tools
+
+        reg = ToolRegistry()
+        reg.register_plugin("weather", "查询中国城市天气")
+        reg.register_plugin("currencies", "查询外汇汇率")
+        reg.register_plugin("image_gen", "AI 生图与改图")
+        reg.register_plugin("oaisearch", "OpenAI 联网搜索")
+        register_builtin_tools(reg, MagicMock(), MagicMock(), None)
+        register_superuser_tools(reg, MagicMock())
+
+        core_norm = reg.get_core_tools_for_user("onebot", "10001")
+        core_su = reg.get_core_tools_for_user("onebot", "999000")
+        self.assertEqual([t.name for t in core_norm], [t.name for t in core_su])
+        core_names = {t.name for t in core_norm}
+        self.assertIn("tool_search", core_names)
+        self.assertIn("oaisearch", core_names)
+        self.assertNotIn("weather", core_names)
+        self.assertNotIn("image_gen", core_names)
+        self.assertNotIn("shell", core_names)
+
+        catalog = reg.get_deferred_catalog_text()
+        self.assertIn("weather(", catalog)
+        self.assertIn("image_gen(", catalog)
+        self.assertIn("shell(", catalog)
+
+        # Exact select: mode
+        matched, denied = reg.search_deferred_tools_with_meta("select:image_gen,weather", "onebot", "10001")
+        self.assertEqual([t.name for t in matched], ["image_gen", "weather"])
+        self.assertEqual(denied, [])
+
+        # Chinese keyword / synonym search
+        fx_matched, _ = reg.search_deferred_tools_with_meta("查一下日元汇率", "onebot", "10001")
+        self.assertIn("currencies", [t.name for t in fx_matched])
+
+        # Non-superuser cannot load superuser tools
+        norm_su_matched, norm_denied = reg.search_deferred_tools_with_meta("select:shell,read_document", "onebot", "10001")
+        self.assertEqual(norm_su_matched, [])
+        self.assertEqual(set(norm_denied), {"shell", "read_document"})
+
+        # Superuser can load superuser tools
+        su_matched, su_denied = reg.search_deferred_tools_with_meta("select:shell,read_document", "onebot", "999000")
+        self.assertEqual({t.name for t in su_matched}, {"shell", "read_document"})
+        self.assertEqual(su_denied, [])
+
+    def test_agent_runner_dynamically_loads_deferred_tool_and_keeps_recent_images_ephemeral(self):
+        import os
+        import tempfile
+        from agent.builtin_tools import register_builtin_tools
+        from agent.runner import AgentRunner
+        from agent.tool_executor import ToolExecutor
+        from nemollm.memory import ConversationMemory
+        from nemollm.types import ToolCall
+        from runtime import context as rt_context
+        from store.conversation_store import ConversationStore
+        from store.database import Database
+        from store.message_store import MessageStore
+        from store.state_store import StateStore
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(os.path.join(td, "test_runner.sqlite"))
+            try:
+                state = StateStore(db)
+                conv = ConversationStore(db)
+                mstore = MessageStore(db)
+                old_mstore = getattr(rt_context, "msg_store", None)
+                rt_context.msg_store = mstore
+                try:
+                    # Seed an ambient recent image in the group with a long vision tag
+                    mstore.ingest(
+                        frontend="onebot", group_id="g_dyn", user_id="u_other", user_name="隔壁群友",
+                        text="", imgs=["https://img.example/chart.png"], message_id="m_img",
+                    )
+                    state.set("img_tags", "global", "https://img.example/chart.png", "这是一张非常详细的K线图分析" * 40)
+
+                    reg = ToolRegistry()
+                    reg.register_plugin("weather", "查询城市天气")
+                    register_builtin_tools(reg, mstore, state, None)
+                    executor = ToolExecutor(reg, None, state, MagicMock())
+                    runner = AgentRunner(ConversationMemory(conv), state, reg, executor)
+
+                    seen_tool_lists: list[list[str]] = []
+                    seen_step1_user_content = []
+
+                    r1 = MagicMock(text="", tool_calls=[ToolCall(id="tc1", name="tool_search", arguments={"query": "select:weather"})])
+                    r2 = MagicMock(text="上海今天晴天！", tool_calls=[])
+
+                    def fake_chat(model, messages, system=None, tools=None, **kwargs):
+                        seen_tool_lists.append([t.name for t in (tools or [])])
+                        if len(seen_tool_lists) == 1:
+                            seen_step1_user_content.append(messages[-1].content)
+                            return r1
+                        return r2
+
+                    mock_client = MagicMock()
+                    mock_client.chat.side_effect = fake_chat
+
+                    with patch("nemollm.registry.get_registry") as mock_get_reg:
+                        mock_reg_inst = MagicMock()
+                        mock_reg_inst.get_models.return_value = [(mock_client, "gpt-5.4")]
+                        mock_get_reg.return_value = mock_reg_inst
+
+                        msg = _make_msg("u_ask", "小明", gid="g_dyn")
+                        actions = runner.run(msg, "上海天气怎么样")
+                        self.assertEqual(actions[0].text, "上海今天晴天！")
+
+                    # Step 1 should NOT have deferred `weather`; Step 2 MUST have `weather` appended at the end!
+                    self.assertEqual(len(seen_tool_lists), 2)
+                    self.assertIn("tool_search", seen_tool_lists[0])
+                    self.assertNotIn("weather", seen_tool_lists[0])
+                    self.assertEqual(seen_tool_lists[1][:-1], seen_tool_lists[0])
+                    self.assertEqual(seen_tool_lists[1][-1], "weather")
+
+                    # Ambient recent image was injected into ephemeral <system-reminder>, NOT persisted to SQLite!
+                    self.assertIn("https://img.example/chart.png", seen_step1_user_content[0])
+                    self.assertIn("<system-reminder>", seen_step1_user_content[0])
+                    saved = conv.get_history("agent:onebot:group:g_dyn", max_turns=10)
+                    self.assertEqual(len(saved), 2)
+                    self.assertNotIn("https://img.example/chart.png", saved[0]["content"])
+                    self.assertNotIn("近期发送的图片记录", saved[0]["content"])
+                finally:
+                    rt_context.msg_store = old_mstore
+            finally:
+                db.close()
+
+    def test_tool_executor_truncates_bulky_outputs_preserving_internal_keys(self):
+        from agent.tool_executor import _truncate_tool_output
+
+        huge = "A" * 15000
+        obs = {
+            "ok": True,
+            "text": "B" * 5000,
+            "payload": {"url": "https://example.com", "markdown_content": huge},
+            "_raw_actions": [{"kind": "send", "photo_url": "https://img.example/1.png"}],
+        }
+        clamped = _truncate_tool_output("webfetch", obs)
+        # Internal keys strictly preserved untouched
+        self.assertEqual(clamped["_raw_actions"], obs["_raw_actions"])
+        # Public fields clamped sharply
+        public_len = len(json.dumps({k: v for k, v in clamped.items() if not k.startswith("_")}, ensure_ascii=False))
+        self.assertLessEqual(public_len, 5200)
+        self.assertIn("已省略", clamped["payload"]["markdown_content"])
+
+        # Skill outputs keep higher budget (up to 12,000 chars)
+        skill_obs = {"result": "S" * 8000}
+        self.assertEqual(len(_truncate_tool_output("skill_gpt_image_prompting", skill_obs)["result"]), 8000)
+
 
 if __name__ == "__main__":
     unittest.main()

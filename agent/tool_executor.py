@@ -5,6 +5,7 @@ or runs them locally (for builtins).
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -15,6 +16,101 @@ from store.state_store import StateStore
 from .tool_registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+# Hard output truncation limits (chars) to prevent single bulky tool responses
+# (such as parallel `webfetch` calls on raw web pages) from blowing up daily token quotas.
+DEFAULT_MAX_TOOL_OUTPUT_CHARS = 4500
+TOOL_OUTPUT_LIMIT_OVERRIDES: dict[str, int] = {
+    "read_document": 24000,
+    "tool_search": 12000,
+}
+_PRESERVED_INTERNAL_KEYS = frozenset({"_raw_actions", "_loaded_tool_names"})
+
+
+def _truncate_str(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit < 200:
+        return text[:limit] + "…"
+    head = int(limit * 0.8)
+    tail = max(0, limit - head - 60)
+    omitted = len(text) - head - tail
+    if tail > 0:
+        return f"{text[:head]}\n\n... [输出过长，已省略中间 {omitted} 字符以节约上下文] ...\n\n{text[-tail:]}"
+    return f"{text[:head]}\n... [输出过长，已省略后续 {omitted} 字符以节约上下文]"
+
+
+def _truncate_tool_output(tool_name: str, obs: dict[str, Any], max_chars: int | None = None) -> dict[str, Any]:
+    """Clamp bulky string/payload fields in a tool observation without touching internal metadata."""
+    if not isinstance(obs, dict):
+        return obs
+
+    if max_chars is None:
+        if tool_name.startswith("skill_"):
+            max_chars = 12000
+        else:
+            max_chars = TOOL_OUTPUT_LIMIT_OVERRIDES.get(tool_name, DEFAULT_MAX_TOOL_OUTPUT_CHARS)
+
+    # Check serialized size excluding internal keys
+    public_view = {k: v for k, v in obs.items() if k not in _PRESERVED_INTERNAL_KEYS}
+    try:
+        serialized_len = len(json.dumps(public_view, ensure_ascii=False, default=str))
+    except Exception:
+        serialized_len = 0
+    if serialized_len <= max_chars:
+        return obs
+
+    out = dict(obs)
+
+    # If both `text` and rich `payload` exist (e.g. legacy plugin like webfetch duplicating content),
+    # avoid paying twice by keeping `text` concise when `payload` carries the main data.
+    payload = out.get("payload")
+    if payload is not None and isinstance(out.get("text"), str):
+        try:
+            payload_len = len(json.dumps(payload, ensure_ascii=False, default=str))
+        except Exception:
+            payload_len = 0
+        if payload_len > 1000 and len(out["text"]) > 400:
+            out["text"] = _truncate_str(out["text"], 400)
+
+    # Truncate primary string fields
+    for key in ("result", "content", "text", "stdout"):
+        val = out.get(key)
+        if isinstance(val, str) and len(val) > max_chars:
+            out[key] = _truncate_str(val, max_chars)
+
+    # Truncate bulky payload (dict string fields or serialized fallback)
+    if out.get("payload") is not None:
+        p = out["payload"]
+        if isinstance(p, str) and len(p) > max_chars:
+            out["payload"] = _truncate_str(p, max_chars)
+        elif isinstance(p, dict):
+            p_copy = dict(p)
+            per_field_cap = max(800, max_chars - 500)
+            for pk, pv in p_copy.items():
+                if isinstance(pv, str) and len(pv) > per_field_cap:
+                    p_copy[pk] = _truncate_str(pv, per_field_cap)
+            try:
+                if len(json.dumps(p_copy, ensure_ascii=False, default=str)) > max_chars:
+                    raw_p = json.dumps(p_copy, ensure_ascii=False, default=str)
+                    out["payload"] = _truncate_str(raw_p, max_chars)
+                else:
+                    out["payload"] = p_copy
+            except Exception:
+                out["payload"] = p_copy
+        else:
+            try:
+                raw_p = json.dumps(p, ensure_ascii=False, default=str)
+                if len(raw_p) > max_chars:
+                    out["payload"] = _truncate_str(raw_p, max_chars)
+            except Exception:
+                pass
+
+    logger.info(
+        "Truncated bulky output for tool %s (%d -> <=%d chars)",
+        tool_name, serialized_len, max_chars,
+    )
+    return out
 
 
 class ToolExecutor:
@@ -46,9 +142,10 @@ class ToolExecutor:
         logger.info("Executing tool: %s with args: %s", tool_name, arguments)
 
         if entry.is_plugin:
-            return self._execute_plugin(entry.plugin_name, arguments, message, entry)
+            obs = self._execute_plugin(entry.plugin_name, arguments, message, entry)
         else:
-            return self._execute_builtin(entry, arguments, message)
+            obs = self._execute_builtin(entry, arguments, message)
+        return _truncate_tool_output(tool_name, obs)
 
     def _execute_builtin(self, entry, arguments: dict, message: Message) -> dict:
         try:

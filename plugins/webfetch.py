@@ -66,18 +66,20 @@ def bot_execute(message: Message, config: dict):
         cleaned_md = re.sub(r'\n{3,}', '\n\n', md_content).strip()
         
         reply_text = f"【抓取成功 ({response.status_code})】\n\n{cleaned_md}"
-        
-        # Truncate if too long for messaging platforms (Agent payload can be longer)
-        if len(reply_text) > 3000:
+
+        # In agent mode, keep `reply` concise to avoid duplicating the entire page in both `text` and `payload`
+        if getattr(message.request, "is_agent", False):
+            message.reply(f"已抓取 {url} (HTTP {response.status_code}，正文共 {len(cleaned_md)} 字符，详见 payload)")
+        elif len(reply_text) > 3000:
             message.reply(reply_text[:3000] + "\n... (为保护聊天界面已截断，Agent 将读取完整 Payload)")
         else:
             message.reply(reply_text)
-            
-        # Give the full text to the Agent payload
+
+        # Give bounded Markdown payload to the Agent to avoid token spikes
         message.payload = {
             "url": url,
             "status_code": response.status_code,
-            "markdown_content": cleaned_md[:8000] # Limit to 8000 to prevent context window overflow
+            "markdown_content": cleaned_md[:4500],
         }
         
     except Exception as e:

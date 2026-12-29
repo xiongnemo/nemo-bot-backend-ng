@@ -141,8 +141,15 @@ class AgentRunner:
         if run_id:
             self.state_store.set("agent", "latest_run_id", scope_key, run_id)
         
-        # Tools this user is allowed to use
-        tools = self.tool_registry.get_tools_for_user(message.frontend, uid)
+        # Tools eagerly sent on Step 1: compact core subset (identical across users/admins)
+        # while deferred tools are discovered on demand via `tool_search`.
+        if type(self.tool_registry) is ToolRegistry:
+            active_tools = list(self.tool_registry.get_core_tools_for_user(message.frontend, uid))
+            deferred_catalog = self.tool_registry.get_deferred_catalog_text()
+        else:
+            active_tools = list(self.tool_registry.get_tools_for_user(message.frontend, uid))
+            deferred_catalog = ""
+        active_tool_names = {t.name for t in active_tools}
         
         # We manually manage the loop here rather than just calling memory.chat() once,
         # because we need to handle multiple tool call steps within a single "turn".
@@ -168,26 +175,30 @@ class AgentRunner:
             reply_ctx = f"\n\n[引用回复提示：当前消息是针对群友 {reply_author} 此前发言的引用/回复]:\n>>> {reply_author} 的原话：{reply_text}".rstrip()
 
         img_str = ""
+        recent_media_context = ""
         if all_imgs:
             img_parts = []
             for url in all_imgs:
                 tag = self.state_store.get("img_tags", "global", url)
                 if tag:
-                    img_parts.append(f"[附图/Image Attached]: {url}\n<图像内容分析>: {tag}")
+                    short_tag = tag[:400] + "…（完整细节可调用 vision_analyze 查看）" if len(tag) > 400 else tag
+                    img_parts.append(f"[附图/Image Attached]: {url}\n<图像内容分析>: {short_tag}")
                 else:
                     img_parts.append(
                         f"[附图/Image Attached]: {url}\n"
-                        f"（系统提示：该图片暂无预提取的图像内容分析。若当前问题需要了解该图片内容，请主动调用 `vision_analyze` 工具对该 URL 进行深度视觉分析！）"
+                        f"（系统提示：暂无预提取分析，如需看图请调用 `vision_analyze` 工具分析此 URL）"
                     )
             urls = "\n\n".join(img_parts)
             img_str = f"\n{urls}"
-            
+
             # Check for overall summary
             summary = self.state_store.get("img_tags", "summary", message.context.message_id)
             if summary:
-                img_str += f"\n\n<多图整体总结>: {summary}"
+                short_summary = summary[:300] + "…" if len(summary) > 300 else summary
+                img_str += f"\n\n<多图整体总结>: {short_summary}"
         else:
-            # If no image was directly attached or quoted in this message, check recent images from group/DM (within 30 mins)
+            # Ambient recent images (within 30 mins): inject ONLY into ephemeral <system-reminder>,
+            # NEVER into `formatted_query` / persisted `conversations` history!
             try:
                 import time as _time
                 from runtime import context as rt_context
@@ -201,24 +212,26 @@ class AgentRunner:
                             sender_name = item["user_name"] or item["user_id"] or "群友"
                             time_str = _time.strftime("%H:%M:%S", _time.localtime(item["timestamp"]))
                             for url in item["imgs"]:
+                                if len(recent_parts) >= 3:
+                                    break
                                 tag = self.state_store.get("img_tags", "global", url)
                                 if tag:
+                                    preview = " ".join(tag.split())
+                                    if len(preview) > 150:
+                                        preview = preview[:150] + "…"
                                     recent_parts.append(
-                                        f"- [群友 {sender_name} 发送于 {time_str}]:\n"
-                                        f"  [附图/Image Attached]: {url}\n"
-                                        f"  <图像内容分析>: {tag}"
+                                        f"- [{sender_name} {time_str}] [附图/Image Attached]: {url} | 摘要: {preview}"
                                     )
                                 else:
                                     recent_parts.append(
-                                        f"- [群友 {sender_name} 发送于 {time_str}]:\n"
-                                        f"  [附图/Image Attached]: {url}\n"
-                                        f"  （系统提示：该图片暂无预提取的图像内容分析。若用户的提问涉及该图，请主动调用 `vision_analyze` 工具传入此 URL 进行深度视觉分析！）"
+                                        f"- [{sender_name} {time_str}] [附图/Image Attached]: {url} | 暂无分析（需看图请调 vision_analyze）"
                                     )
+                            if len(recent_parts) >= 3:
+                                break
                         if recent_parts:
-                            img_str = (
-                                "\n\n【近期发送的图片记录 (Recent Media in Chat)】"
-                                "（系统提示：若用户的提问涉及看图、识图、对比、鉴定或读图等视觉需求，且指向近期发送的照片，请参考以下图片。如需深度分析请主动调用 `vision_analyze` 工具）：\n"
-                                + "\n\n".join(recent_parts)
+                            recent_media_context = (
+                                "【近期聊天图片参考（仅本轮可见，如需细看请调 vision_analyze）】\n"
+                                + "\n".join(recent_parts)
                             )
             except Exception:
                 logger.exception("Failed to load recent media context")
@@ -377,7 +390,9 @@ class AgentRunner:
             self.state_store,
             model_name=primary_model,
             max_steps=self.max_steps,
-            tools=tools,
+            tools=active_tools,
+            deferred_tools_catalog=deferred_catalog,
+            recent_media_context=recent_media_context,
         )
 
         turn_user_content = (
@@ -412,7 +427,7 @@ class AgentRunner:
                         model=actual_model,
                         messages=messages,
                         system=system_prompt,
-                        tools=tools,
+                        tools=active_tools,
                         **chat_kwargs,
                     )
                     registry.report_success(client, actual_model)
@@ -528,6 +543,15 @@ class AgentRunner:
                             turn_tool_counts[t_name] = current_cnt + 1
 
                     obs = self.tool_executor.execute(tc.name, tc.arguments, message)
+                    if isinstance(obs, dict) and "_loaded_tool_names" in obs:
+                        loaded_names = obs.pop("_loaded_tool_names") or []
+                        with turn_lock:
+                            for lname in loaded_names:
+                                if lname not in active_tool_names:
+                                    lentry = self.tool_registry.get_tool(lname)
+                                    if lentry and (not lentry.requires_superuser or is_su):
+                                        active_tools.append(lentry.definition)
+                                        active_tool_names.add(lname)
                     if isinstance(obs, dict) and "_raw_actions" in obs:
                         raw = obs.pop("_raw_actions")
                         for a in raw:
