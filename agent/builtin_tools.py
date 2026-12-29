@@ -17,13 +17,23 @@ logger = logging.getLogger(__name__)
 # 1. Search Chat History
 SEARCH_HISTORY_DEF = ToolDefinition(
     name="search_chat_history",
-    description="在当前群聊或私聊的历史消息中搜索。可以按文本关键词搜索、或按特定发言人（昵称/名片/账号ID）过滤。如果未指定人名则默认在全群/当前会话中搜索。",
+    description=(
+        "在当前群聊或私聊的历史消息中搜索。支持按发言人（昵称/名片/账号ID）查某人最近的发言，或按正文关键词检索。"
+        "【重要用法】要查某位群友最近的发言记录时，只传 user 参数（优先传其账号ID，或群名片/昵称），query 务必留空不要填！"
+        "严禁把发言人昵称填进 query（除非你想搜正文里包含该词的消息）。"
+    ),
     parameters={
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "搜索关键词（可选。例如 '出差' 或 '开会'。如果不搜具体关键词可留空或填 *）"},
-            "user": {"type": "string", "description": "发言人的昵称、群名片或账号ID（可选。支持纯 ID 如 '123456'、带平台前缀的 ID 如 'onebot:123456'、'TerminalUser' 或昵称如 '小明'。不填则搜索全群所有人的消息）"},
-            "limit": {"type": "integer", "description": "返回最多结果条数", "default": 10},
+            "query": {
+                "type": "string",
+                "description": "消息正文搜索关键词（可选，如 '烤肉' 或 '开会'）。查某人最近说了什么时必须留空或填 '*'，不要把发言人名字填在这里！",
+            },
+            "user": {
+                "type": "string",
+                "description": "发言人的账号ID或群名片/昵称（可选，支持模糊与简繁匹配；优先传纯账号ID如 '512065954'，或昵称如 '嘉欣'，无需带 '@'。不填则搜全群）。",
+            },
+            "limit": {"type": "integer", "description": "返回最多结果条数", "default": 15},
         },
         "required": [],
     },
@@ -37,26 +47,63 @@ def _format_msg_time(r: dict) -> str:
     return str(r.get("created_at") or "")
 
 def search_history_executor(args: dict, msg: Message, store: MessageStore) -> dict:
-    query = args.get("query", "")
-    user = args.get("user", "")
-    limit = args.get("limit", 10)
+    query = (args.get("query") or "").strip()
+    user = (args.get("user") or "").strip()
+    limit = int(args.get("limit") or 15)
     group_id = msg.context.group_id
     dm_user_id = msg.context.user_id if not group_id else ""
-    
+
     results = store.search(query=query, user=user, group_id=group_id, dm_user_id=dm_user_id, limit=limit)
-    
+
+    note_prefix = ""
+    # Graceful fallback: if both `user` and `query` were passed and yielded 0 hits,
+    # check if `query` looked like a variant of the user's name and fall back to their recent messages.
+    if not results and user and query and query != "*":
+        user_only = store.search(query="", user=user, group_id=group_id, dm_user_id=dm_user_id, limit=limit)
+        if user_only:
+            from store.message_store import _normalize_handle
+            qn = _normalize_handle(query)
+            un = _normalize_handle(user)
+            sample_names = {_normalize_handle(r.get("user_name") or "") for r in user_only}
+            looks_like_name = (
+                qn == un
+                or (len(qn) >= 2 and (qn in un or un in qn))
+                or any(qn and (qn in sn or sn in qn) for sn in sample_names if sn)
+            )
+            if looks_like_name:
+                results = user_only
+                note_prefix = f"（已自动按发言人 '{user}' 返回其最近发言）\n"
+            else:
+                return {
+                    "result": (
+                        f"未找到发言人匹配 '{user}' 且正文包含 '{query}' 的消息。"
+                        f"（注：该发言人在本群有历史消息，如需查看其全部最近发言，请将 query 留空仅传 user='{user}'）"
+                    )
+                }
+
     if not results:
         target_desc = f"发言人匹配 '{user}' 的" if user else "全群"
         kw_desc = f"包含 '{query}' 的" if query and query != "*" else ""
         return {"result": f"未找到{target_desc}{kw_desc}消息。"}
-    
+
     formatted = []
     for r in results:
         sender = r.get("user_name") or r.get("user_id") or "Unknown"
         sender_id_info = f"({r.get('user_id')})" if r.get('user_id') and r.get('user_name') else ""
-        formatted.append(f"[{_format_msg_time(r)}] {sender}{sender_id_info}: {r.get('text')}")
-        
-    return {"result": "\n".join(formatted)}
+        body = (r.get("text") or "").strip()
+        imgs_raw = r.get("imgs_json") or ""
+        has_imgs = bool(imgs_raw and imgs_raw != "[]")
+        if not body and has_imgs:
+            body = "[附图]"
+        elif body and has_imgs:
+            body = f"{body} [附图]"
+        elif not body:
+            continue
+        formatted.append(f"[{_format_msg_time(r)}] {sender}{sender_id_info}: {body}")
+
+    if not formatted:
+        return {"result": "找到的记录均为空消息（无文本或图片）。"}
+    return {"result": note_prefix + "\n".join(formatted)}
 
 
 # 2. Get Recent Messages

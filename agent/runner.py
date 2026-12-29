@@ -315,12 +315,42 @@ class AgentRunner:
             except Exception:
                 logger.exception("Failed to load recent messages for bare @mention")
 
+        # Extract non-self @mentioned group members (with exact IDs) from structured raw_message segments
+        # so the Agent can directly pass exact user_ids to `search_chat_history` instead of guessing nicknames.
+        mention_ctx = ""
+        if gid:
+            try:
+                raw_msg = getattr(message.request, "raw_message", None)
+                if isinstance(raw_msg, str) and raw_msg.startswith("["):
+                    try:
+                        raw_msg = json.loads(raw_msg)
+                    except Exception:
+                        raw_msg = None
+                if isinstance(raw_msg, list):
+                    self_id_str = str(getattr(message.context, "self_id", "") or "")
+                    mentioned_parts = []
+                    seen_mids = set()
+                    for seg in raw_msg:
+                        if not isinstance(seg, dict) or seg.get("type") != "at":
+                            continue
+                        seg_data = seg.get("data") or {}
+                        m_uid = str(seg_data.get("qq") or seg_data.get("id") or "").strip()
+                        if not m_uid or m_uid == "all" or (self_id_str and m_uid == self_id_str) or m_uid in seen_mids:
+                            continue
+                        seen_mids.add(m_uid)
+                        m_name = str(seg_data.get("name") or "").strip()
+                        mentioned_parts.append(f"{m_name} (ID: {m_uid})" if m_name else f"ID: {m_uid}")
+                    if mentioned_parts:
+                        mention_ctx = f"\n[本消息 @提及的群友: {', '.join(mentioned_parts)}]"
+            except Exception:
+                pass
+
         # Append new user message with speaker injection if in group.
         # `formatted_query` (without ephemeral `<system-reminder>`) is what gets persisted to history
         # so prior turns remain strictly append-only and cacheable across turns.
         if gid:
             group_info = f" (Group: {message.context.group_name})" if getattr(message.context, "group_name", "") else ""
-            formatted_query = f"[{message.context.user_name} (ID: {uid}){group_info}]:\n{effective_query}{reply_ctx}{img_str}{files_str}"
+            formatted_query = f"[{message.context.user_name} (ID: {uid}){group_info}]:\n{effective_query}{mention_ctx}{reply_ctx}{img_str}{files_str}"
         else:
             formatted_query = f"{effective_query}{reply_ctx}{img_str}{files_str}"
 
