@@ -48,15 +48,16 @@ logger = logging.getLogger(__name__)
 _name = "AI 生图 / 改图"
 _command = ["draw", "imagine", "imgen", "画图", "生图", "改图"]
 _require_space = True
-_man = """使用 AI 生图模型（默认 gpt-image-2.5-sunburst）进行文生图或带参考图改图。
-用法: {0} [--size 1024x1024|1536x1024|1024x1536] [--quality low|medium|high] [--bg transparent] [--flare] <画面描述>
+_man = """使用 AI 生图模型（默认 gpt-image-2.5-sunburst，兼容 2.6）进行文生图或带参考图改图。
+用法: {0} [--size auto|1024x1024|1536x1024|1024x1536|宽x高] [--quality low|medium|high|xhigh|max] [--complexity low|medium|high] [--bg transparent] [--format png|jpeg|webp|gif] [--flare] <画面描述>
 例如: {0} 一只戴眼镜盯盘看K线的橘猫，赛博朋克风格
 例如: 改图 把背景换成富士山樱花（随消息附带图片即可自动进入图生图编辑模式）
 """
 _tool_description = (
-    "使用 AI 生图模型（默认 gpt-image-2.5-sunburst）根据文字描述生成图片（文生图），"
+    "使用 AI 生图模型（默认 gpt-image-2.5-sunburst，兼容 2.6）根据文字描述生成图片（文生图），"
     "或基于用户/上下文中的参考图片进行二次创作与局部修改（图生图/改图）。"
-    "当用户要求画图、生成插画/壁纸/表情包/梗图，或者要求把某张图换风格、换背景、加元素时调用此工具。"
+    "当遇到复杂排版、含精确中文字体的海报、信息图、UI原型、商业摄影、多格分镜或精准多图参考改图时，"
+    "强烈建议先调用 `skill_gpt_image_prompting` 加载 GPT-Image 2.5/2.6 提示词与参数工程规范，再调用本工具出图。"
     "调用成功后，底层系统会自动把生成的图片随你的最终回复一同发送给用户。"
 )
 _parameters = {
@@ -64,7 +65,7 @@ _parameters = {
     "properties": {
         "prompt": {
             "type": "string",
-            "description": "清晰、具体的画面描述或改图指令（中英文均可，建议包含主体、风格、构图、光线、细节或具体修改要求）。",
+            "description": "规格化、具体的画面描述或改图指令（先定用途与画幅，再写场景/机位/光线、主体与具象细节，图中精确文字用双引号包裹，改图需显式声明保持不变的元素）。",
         },
         "image_urls": {
             "type": "array",
@@ -73,18 +74,27 @@ _parameters = {
         },
         "size": {
             "type": "string",
-            "enum": ["auto", "1024x1024", "1536x1024", "1024x1536"],
-            "description": "可选。画幅与分辨率：auto（默认自适应）、1024x1024（方图）、1536x1024（横图）、1024x1536（竖图）。",
+            "description": "可选。画幅与分辨率：auto（默认自适应）、1024x1024（方图）、1536x1024（横图）、1024x1536（竖图），或自定义 WIDTHxHEIGHT（宽高为 16 的正倍数）。",
         },
         "quality": {
             "type": "string",
+            "enum": ["auto", "low", "medium", "high", "xhigh", "max"],
+            "description": "可选。渲染画质：low（快）、medium（默认均衡）、high（精细文字/海报推荐）、xhigh/max（极致细节）、auto。",
+        },
+        "complexity": {
+            "type": "string",
             "enum": ["low", "medium", "high"],
-            "description": "可选。生成质量：low（快速草稿）、medium（默认推荐）、high（最高细节）。",
+            "description": "可选（GPT-Image 2.6 规划深度，独立于画质）：low（轻量改图/快速迭代）、medium（常规复杂构图）、high（密集信息图/多约束排版）。若底层模型不支持将自动省略。",
         },
         "background": {
             "type": "string",
             "enum": ["auto", "transparent", "opaque"],
-            "description": "可选。背景类型：auto（默认）、transparent（透明底 PNG，适合贴纸/图标）、opaque（不透明）。",
+            "description": "可选。背景类型：auto（默认）、transparent（透明底 PNG/WebP，适合贴纸/Logo）、opaque（不透明）。",
+        },
+        "output_format": {
+            "type": "string",
+            "enum": ["png", "jpeg", "webp", "gif"],
+            "description": "可选。输出格式：png（默认）、jpeg、webp，或 gif（2.6 原生动画）。透明底时只能用 png 或 webp。",
         },
         "fast": {
             "type": "boolean",
@@ -100,11 +110,26 @@ DEFAULT_MODEL = "gpt-image-2.5-sunburst"
 DEFAULT_FALLBACK_MODEL = "gpt-image-2.5-flare"
 
 VALID_SIZES = {"auto", "1024x1024", "1536x1024", "1024x1536"}
-VALID_QUALITIES = {"low", "medium", "high"}
+CUSTOM_SIZE_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
+VALID_QUALITIES = {"auto", "low", "medium", "high", "xhigh", "max"}
+VALID_COMPLEXITIES = {"low", "medium", "high"}
 VALID_BACKGROUNDS = {"auto", "transparent", "opaque"}
+VALID_OUTPUT_FORMATS = {"png", "jpeg", "webp", "gif"}
 MAX_REF_IMAGES = 4
 MAX_CACHED_IMAGES = 200
 REF_IMAGE_MAX_DIM = 1536
+
+
+def _normalize_size(raw: str) -> str:
+    val = (raw or "auto").strip().lower()
+    if val in VALID_SIZES:
+        return val
+    m = CUSTOM_SIZE_RE.match(val)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if 256 <= w <= 3840 and 256 <= h <= 3840 and w % 16 == 0 and h % 16 == 0:
+            return f"{w}x{h}"
+    return "auto"
 
 
 def _pick_default_provider(providers: dict[str, Any]) -> str:
@@ -188,7 +213,9 @@ def _parse_args(raw_args: str, attached_imgs: list[str] | None = None) -> dict[s
         "image_urls": [],
         "size": "auto",
         "quality": "medium",
+        "complexity": "",
         "background": "auto",
+        "output_format": "",
         "fast": False,
     }
 
@@ -204,36 +231,55 @@ def _parse_args(raw_args: str, attached_imgs: list[str] | None = None) -> dict[s
                     params["image_urls"] = [str(u).strip() for u in raw_urls if str(u).strip()]
                 elif data.get("image_url"):
                     params["image_urls"] = [str(data["image_url"]).strip()]
-                size = str(data.get("size") or "auto").strip().lower()
-                if size in VALID_SIZES:
-                    params["size"] = size
+                params["size"] = _normalize_size(str(data.get("size") or "auto"))
                 quality = str(data.get("quality") or "medium").strip().lower()
                 if quality in VALID_QUALITIES:
                     params["quality"] = quality
+                comp = str(data.get("complexity") or "").strip().lower()
+                if comp in VALID_COMPLEXITIES:
+                    params["complexity"] = comp
                 bg = str(data.get("background") or "auto").strip().lower()
                 if bg in VALID_BACKGROUNDS:
                     params["background"] = bg
+                fmt = str(data.get("output_format") or "").strip().lower()
+                if fmt in VALID_OUTPUT_FORMATS:
+                    params["output_format"] = fmt
+                if params["background"] == "transparent" and params["output_format"] == "jpeg":
+                    params["output_format"] = "png"
                 params["fast"] = bool(data.get("fast", False))
                 return params
         except json.JSONDecodeError:
             pass
 
-    # CLI flag extraction: --size / --quality / --bg / --background / --flare / --fast
+    # CLI flag extraction: --size / --quality / --complexity / --bg / --format / --flare / --fast
     remaining = text
-    m_size = re.search(r"--size(?:=|\s+)(auto|1024x1024|1536x1024|1024x1536)\b", remaining, re.IGNORECASE)
+    m_size = re.search(r"--size(?:=|\s+)(auto|\d{3,4}x\d{3,4})\b", remaining, re.IGNORECASE)
     if m_size:
-        params["size"] = m_size.group(1).lower()
+        params["size"] = _normalize_size(m_size.group(1))
         remaining = remaining[:m_size.start()] + " " + remaining[m_size.end():]
 
-    m_qual = re.search(r"--quality(?:=|\s+)(low|medium|high)\b", remaining, re.IGNORECASE)
+    m_qual = re.search(r"--quality(?:=|\s+)(auto|low|medium|high|xhigh|max)\b", remaining, re.IGNORECASE)
     if m_qual:
         params["quality"] = m_qual.group(1).lower()
         remaining = remaining[:m_qual.start()] + " " + remaining[m_qual.end():]
+
+    m_comp = re.search(r"--complexity(?:=|\s+)(low|medium|high)\b", remaining, re.IGNORECASE)
+    if m_comp:
+        params["complexity"] = m_comp.group(1).lower()
+        remaining = remaining[:m_comp.start()] + " " + remaining[m_comp.end():]
 
     m_bg = re.search(r"--(?:bg|background)(?:=|\s+)(auto|transparent|opaque)\b", remaining, re.IGNORECASE)
     if m_bg:
         params["background"] = m_bg.group(1).lower()
         remaining = remaining[:m_bg.start()] + " " + remaining[m_bg.end():]
+
+    m_fmt = re.search(r"--(?:format|output_format)(?:=|\s+)(png|jpeg|webp|gif)\b", remaining, re.IGNORECASE)
+    if m_fmt:
+        params["output_format"] = m_fmt.group(1).lower()
+        remaining = remaining[:m_fmt.start()] + " " + remaining[m_fmt.end():]
+
+    if params["background"] == "transparent" and params["output_format"] == "jpeg":
+        params["output_format"] = "png"
 
     m_fast = re.search(r"--(?:flare|fast)\b", remaining, re.IGNORECASE)
     if m_fast:
@@ -354,7 +400,9 @@ def generate_or_edit_image(
     image_urls: list[str] | None = None,
     size: str = "auto",
     quality: str = "medium",
+    complexity: str = "",
     background: str = "auto",
+    output_format: str = "",
     fast: bool = False,
     config: dict | None = None,
 ) -> dict[str, Any]:
@@ -384,6 +432,9 @@ def generate_or_edit_image(
     mode = "edit" if ref_files else "generate"
     llm_timeout = float((backend_config.get("llm", {}) or {}).get("timeout", 300))
     req_timeout = (min(30.0, llm_timeout), max(180.0, llm_timeout))
+    effective_fmt = output_format
+    if background == "transparent" and effective_fmt == "jpeg":
+        effective_fmt = "png"
 
     last_exc: Exception | None = None
     for idx, (pname, base_url, api_key, model_name) in enumerate(targets):
@@ -391,8 +442,8 @@ def generate_or_edit_image(
         headers = {"Authorization": f"Bearer {api_key}"}
 
         logger.info(
-            "Executing image_gen (%s) via %s:%s (size=%s, quality=%s, refs=%d) prompt=%r",
-            mode, pname, model_name, size, quality, len(ref_files), clean_prompt[:120],
+            "Executing image_gen (%s) via %s:%s (size=%s, quality=%s, complexity=%s, refs=%d) prompt=%r",
+            mode, pname, model_name, size, quality, complexity or "-", len(ref_files), clean_prompt[:120],
         )
 
         try:
@@ -406,14 +457,28 @@ def generate_or_edit_image(
                 }
                 if size != "auto":
                     payload["size"] = size
+                if complexity:
+                    payload["complexity"] = complexity
                 if background != "auto":
                     payload["background"] = background
+                if effective_fmt:
+                    payload["output_format"] = effective_fmt
                 resp = requests.post(
                     url,
                     headers={**headers, "Content-Type": "application/json"},
                     json=payload,
                     timeout=req_timeout,
                 )
+                # Auto-retry without 2.6-only `complexity` if a 2.5 upstream rejects it with 400
+                if resp.status_code == 400 and "complexity" in resp.text.lower() and "complexity" in payload:
+                    logger.warning("complexity unsupported for %s, retrying without complexity.", model_name)
+                    retry_payload = {k: v for k, v in payload.items() if k != "complexity"}
+                    resp = requests.post(
+                        url,
+                        headers={**headers, "Content-Type": "application/json"},
+                        json=retry_payload,
+                        timeout=req_timeout,
+                    )
             else:
                 url = f"{endpoint_base}/images/edits"
                 form_data: dict[str, str] = {
@@ -424,8 +489,12 @@ def generate_or_edit_image(
                 }
                 if size != "auto":
                     form_data["size"] = size
+                if complexity:
+                    form_data["complexity"] = complexity
                 if background != "auto":
                     form_data["background"] = background
+                if effective_fmt:
+                    form_data["output_format"] = effective_fmt
                 field_name = "image" if len(ref_files) == 1 else "image[]"
                 files_param = [(field_name, f_tuple) for f_tuple in ref_files]
                 resp = requests.post(
@@ -435,6 +504,16 @@ def generate_or_edit_image(
                     files=files_param,
                     timeout=req_timeout,
                 )
+                if resp.status_code == 400 and "complexity" in resp.text.lower() and "complexity" in form_data:
+                    logger.warning("complexity unsupported for %s edit, retrying without complexity.", model_name)
+                    retry_form = {k: v for k, v in form_data.items() if k != "complexity"}
+                    resp = requests.post(
+                        url,
+                        headers=headers,
+                        data=retry_form,
+                        files=files_param,
+                        timeout=req_timeout,
+                    )
 
             if resp.status_code != 200:
                 logger.warning("Image API error (%s:%s): HTTP %d %s", pname, model_name, resp.status_code, resp.text[:300])
@@ -492,7 +571,9 @@ def bot_execute(message: Message, config: dict) -> None:
             image_urls=image_urls,
             size=parsed["size"],
             quality=parsed["quality"],
+            complexity=parsed["complexity"],
             background=parsed["background"],
+            output_format=parsed["output_format"],
             fast=parsed["fast"],
             config=config,
         )

@@ -1,4 +1,4 @@
-import os
+import logging
 from pathlib import Path
 from typing import Any, List
 import yaml
@@ -6,6 +6,9 @@ import yaml
 from nemollm.types import ToolDefinition
 from core.message import Message
 
+logger = logging.getLogger(__name__)
+
+BUILTIN_SKILLS_DIR = Path("skills")
 SKILLS_DIR = Path("data/skills")
 
 SKILL_WRITE_DEF = ToolDefinition(
@@ -65,7 +68,7 @@ def skill_write_executor(args: dict, msg: Message, sender: Any = None) -> dict:
 
 SKILL_READ_DEF = ToolDefinition(
     name="skill_read_file",
-    description="读取现有技能文件内容的安全工具。",
+    description="读取现有技能文件内容的安全工具（支持读取 data/skills 与内置 skills 目录）。",
     parameters={
         "type": "object",
         "properties": {
@@ -80,61 +83,75 @@ def skill_read_executor(args: dict, msg: Message, sender: Any = None) -> dict:
     skill_name = args.get("skill_name", "")
     file_path = args.get("file_path", "")
     
-    if ".." in file_path:
+    if ".." in file_path or file_path.startswith("/") or file_path.startswith("\\"):
         return {"error": "非法路径。"}
-        
-    target_file = (SKILLS_DIR / skill_name / file_path).resolve()
-    if not str(target_file).startswith(str(SKILLS_DIR.resolve())):
-        return {"error": "越界访问拦截。"}
-        
-    if not target_file.exists():
-        return {"error": f"文件不存在: {file_path}"}
-        
-    try:
-        return {"content": target_file.read_text(encoding='utf-8')}
-    except Exception as e:
-        return {"error": f"读取失败: {e}"}
 
-def load_dynamic_skills() -> List[tuple[ToolDefinition, callable]]:
-    """Scan SKILLS_DIR and generate ToolDefinitions dynamically."""
-    tools = []
+    for base_dir in (SKILLS_DIR, BUILTIN_SKILLS_DIR):
+        target_file = (base_dir / skill_name / file_path).resolve()
+        if not str(target_file).startswith(str(base_dir.resolve())):
+            continue
+        if target_file.exists() and target_file.is_file():
+            try:
+                return {"content": target_file.read_text(encoding='utf-8')}
+            except Exception as e:
+                return {"error": f"读取失败: {e}"}
+
+    return {"error": f"文件不存在: {skill_name}/{file_path}"}
+
+
+def _scan_skills_dir(base_dir: Path) -> dict[str, tuple[ToolDefinition, callable, bool]]:
+    found: dict[str, tuple[ToolDefinition, callable, bool]] = {}
+    if not base_dir.exists():
+        return found
+
+    for skill_path in sorted(base_dir.iterdir(), key=lambda p: p.name):
+        if not skill_path.is_dir():
+            continue
+        skill_md = skill_path / "SKILL.md"
+        if not skill_md.exists():
+            continue
+        try:
+            content = skill_md.read_text(encoding='utf-8')
+            parts = content.split("---", 2)
+            if len(parts) < 3:
+                continue
+            frontmatter = yaml.safe_load(parts[1]) or {}
+            name = str(frontmatter.get("name") or "").strip()
+            desc = str(frontmatter.get("description") or "").strip()
+            requires_su = bool(frontmatter.get("requires_superuser", False))
+            body = parts[2].strip()
+
+            if name and desc:
+                def make_executor(b):
+                    return lambda args, msg, sender=None: {"result": f"【技能说明书已加载】请遵循以下指示执行：\n\n{b}"}
+
+                tool_def = ToolDefinition(
+                    name=f"skill_{name}",
+                    description=f"[SKILL] {desc}",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "input": {"type": "string", "description": "附加输入或当前任务简述（可选）"}
+                        }
+                    }
+                )
+                found[name] = (tool_def, make_executor(body), requires_su)
+        except Exception as e:
+            logger.warning("Error loading skill %s from %s: %s", skill_path.name, base_dir, e)
+    return found
+
+
+def load_dynamic_skills() -> List[tuple[ToolDefinition, callable, bool]]:
+    """Scan built-in `skills/` and runtime `data/skills/` to generate ToolDefinitions dynamically.
+
+    Runtime skills in `data/skills/` override built-in skills of the same name.
+    """
     if not SKILLS_DIR.exists():
         SKILLS_DIR.mkdir(parents=True, exist_ok=True)
-        return tools
-        
-    for skill_path in SKILLS_DIR.iterdir():
-        if skill_path.is_dir():
-            skill_md = skill_path / "SKILL.md"
-            if skill_md.exists():
-                try:
-                    content = skill_md.read_text(encoding='utf-8')
-                    parts = content.split("---", 2)
-                    if len(parts) >= 3:
-                        frontmatter = yaml.safe_load(parts[1])
-                        name = frontmatter.get("name")
-                        desc = frontmatter.get("description")
-                        requires_su = frontmatter.get("requires_superuser", False)
-                        body = parts[2].strip()
-                        
-                        if name and desc:
-                            # Create a closure to capture body correctly
-                            def make_executor(b):
-                                return lambda args, msg, sender=None: {"result": f"【技能说明书已加载】请遵循以下指示执行：\n\n{b}"}
-                                
-                            tool_def = ToolDefinition(
-                                name=f"skill_{name}",
-                                description=f"[SKILL] {desc}",
-                                parameters={
-                                    "type": "object",
-                                    "properties": {
-                                        "input": {"type": "string", "description": "附加输入"}
-                                    }
-                                }
-                            )
-                            tools.append((tool_def, make_executor(body), requires_su))
-                except Exception as e:
-                    print(f"Error loading skill {skill_path.name}: {e}")
-    return tools
+
+    merged = _scan_skills_dir(BUILTIN_SKILLS_DIR)
+    merged.update(_scan_skills_dir(SKILLS_DIR))
+    return [merged[k] for k in sorted(merged.keys())]
     
 def register_skills(registry):
     # Register core management tools
@@ -142,5 +159,8 @@ def register_skills(registry):
     registry.register_builtin(SKILL_READ_DEF, skill_read_executor, requires_superuser=True)
     
     # Register dynamically discovered skills
-    for t_def, t_exec, req_su in load_dynamic_skills():
+    skills = load_dynamic_skills()
+    for t_def, t_exec, req_su in skills:
         registry.register_builtin(t_def, t_exec, requires_superuser=req_su)
+    if skills:
+        logger.info("Registered %d dynamic agent skills: %s", len(skills), ", ".join(t[0].name for t in skills))

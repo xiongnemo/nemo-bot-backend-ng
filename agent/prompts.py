@@ -253,7 +253,7 @@ Agent Execution Rules:
     tool_names = [t.name for t in tools] if tools else []
     cap_lines = [
         "- 视觉多模态看图：已就绪（可直接读取上下文近期图片缓冲区或调用 vision_analyze 工具进行深度看图分析）",
-        "- AI 生图与改图（image_gen）：已就绪（当群友要求画图、生成图片/壁纸/表情包或基于已有参考图进行改图二创时，直接调用 image_gen 工具，系统会自动将生成的图片随回复发出）",
+        "- AI 生图与改图（image_gen）：已就绪（当群友要求画图、生成图片/海报/表情包或基于参考图改图二创时，复杂排版/文字/改图建议先调用 `skill_gpt_image_prompting` 获取 GPT-Image 2.5/2.6 最佳实践，再调用 `image_gen`，系统会自动随回复发图）",
         "- 实时全网搜索：已就绪（支持并发调用 oaisearch OpenAI 联网搜索、antsearch Anthropic 联网搜索与网页正文抓取）",
         "- 代码沙盒执行：已就绪（支持安全数学计算与 Python 代码运算）",
         "- 永续合约模拟盘（paper_trade）：已就绪！当群友说'帮我开多/开空/下单/买两千刀/开现货/平仓/查持仓/看模拟榜/下海'时，指的都是内置模拟盘，务必直接调用 paper_trade 执行（现货自动映射为 1x 做多），切勿拒绝说没有真实交易所权限",

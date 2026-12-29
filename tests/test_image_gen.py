@@ -203,6 +203,57 @@ class TestImageGenPlugin(unittest.TestCase):
             self.assertEqual(mock_post.call_count, 0)
             self.assertTrue(replies_bad[0]["text"].startswith("400: nemo: "))
 
+    @patch("plugins.image_gen.requests.post")
+    def test_26_parameters_and_complexity_400_fallback(self, mock_post):
+        out_b64 = base64.b64encode(_png_bytes(64, 64)).decode("utf-8")
+        bad_400 = MagicMock()
+        bad_400.status_code = 400
+        bad_400.text = "Unknown parameter: 'complexity'"
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.json.return_value = {"data": [{"b64_json": out_b64, "size": "1280x720"}]}
+        mock_post.side_effect = [bad_400, ok_resp]
+
+        with patch.object(image_gen, "backend_config", FAKE_LLM_CFG):
+            msg, replies = _make_msg(
+                json.dumps({
+                    "prompt": "简洁信息图",
+                    "size": "1280x720",
+                    "quality": "xhigh",
+                    "complexity": "high",
+                    "background": "transparent",
+                    "output_format": "jpeg",  # transparent coerces jpeg -> png
+                }),
+                command="image_gen",
+                is_agent=True,
+            )
+            image_gen.bot_execute(msg, {})
+
+        self.assertEqual(mock_post.call_count, 2)
+        first_payload = mock_post.call_args_list[0].kwargs["json"]
+        second_payload = mock_post.call_args_list[1].kwargs["json"]
+        self.assertEqual(first_payload["size"], "1280x720")
+        self.assertEqual(first_payload["quality"], "xhigh")
+        self.assertEqual(first_payload["complexity"], "high")
+        self.assertEqual(first_payload["output_format"], "png")
+        self.assertNotIn("complexity", second_payload)
+        photo_path = replies[0]["photo_url"]
+        self.assertTrue(os.path.isfile(photo_path))
+        os.unlink(photo_path)
+
+    def test_builtin_gpt_image_prompting_skill_registered_for_all_users(self):
+        from agent.skills import register_skills
+        from agent.tool_registry import ToolRegistry
+
+        reg = ToolRegistry()
+        register_skills(reg)
+        entry = reg.get_tool("skill_gpt_image_prompting")
+        self.assertIsNotNone(entry)
+        self.assertFalse(entry.requires_superuser)
+        res = entry.builtin_executor({}, None)
+        self.assertIn("黄金五段式", res["result"])
+        self.assertIn("Surgical Edit", res["result"])
+
 
 if __name__ == "__main__":
     unittest.main()
