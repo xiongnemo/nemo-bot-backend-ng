@@ -316,7 +316,9 @@ class TestPromptCachingArchitecture(unittest.TestCase):
         })
         static_sys, ephemeral_ctx = build_prompt_parts(msg, state, model_name="gpt-5.4", max_steps=10, tools=[])
         self.assertNotIn("【投资免责声明】", static_sys)
+        self.assertIn("AI 客服式推销收尾", static_sys)
         self.assertIn("【本轮人格口吻锚点", ephemeral_ctx)
+        self.assertIn("AI 客服推销式尾巴", ephemeral_ctx)
         self.assertIn("福贺久留美", ephemeral_ctx)
         self.assertIn(kurumi.get_voice_anchor(), ephemeral_ctx)
 

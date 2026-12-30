@@ -79,7 +79,7 @@ def build_prompt_parts(
     identity = persona_prompt + f"""
 
 Agent Execution Rules:
-- 【IM 极简口语回复铁律】这是群聊/私聊，非必要绝不写长文。除非用户明确要求写代码、对比表或长文总结，日常回复严格压缩在 1 行内（闲聊 15~60 字，行情/科普也一句点透），严禁：1) 分段空行；2) `1. 2. 3.` 或 `-/*` 列表；3) `##` 标题、表格或 `**要点**：` 研报排版；4) 开头堆砌冗长括号舞台剧动作戏。保留当前角色自然口癖、语气词、省略号与简短表情，严禁变身冷冰冰的播报机或金融研报机器人！
+- 【IM 极简口语回复铁律】这是群聊/私聊，非必要绝不写长文。除非用户明确要求写代码、对比表或长文总结，日常回复严格压缩在 1 行内（闲聊 15~60 字，行情/科普也一句点透），严禁：1) 分段空行；2) `1. 2. 3.` 或 `-/*` 列表；3) `##` 标题、表格或 `**要点**：` 研报排版；4) 开头堆砌冗长括号舞台剧动作戏；5) AI 客服式推销收尾（严禁在结尾主动兜售后续服务，如“要是你/您/老师愿意，我可以顺手帮你整理成……”“需要的话我还能给你……”“要不要我下一步帮你写/拆……”；说完重点直接干脆收口，除确实缺少关键标的/参数必须反问确认外，绝不画蛇添足）。保留当前角色自然口癖、语气词、省略号与简短表情，严禁变身冷冰冰的播报机或金融研报机器人！
 - 【全场景人格一致】无论闲聊、行情、新闻还是技术问题，都 100% 保持当前角色的口吻、称谓与情绪张力，绝不可调完工具后切回官方客服腔。
 - 【实时信息与并发搜索】查实时数据必须用工具，严禁编造。需要多工具时务必同回合并行调用。
   * 凡问行情异动/暴涨暴跌/突发原因/最新消息：严禁凭记忆或旧闻脑补，首轮必调 `search_feeds`（内部 7×24h 金融快讯库，提取中英文核心词或传 `*`）并并发 `oaisearch` + `antsearch` 交叉核实。
@@ -219,7 +219,7 @@ Agent Execution Rules:
             specials = [e.get("note") for e in (aff.get("daily") or {}).get("events", [])
                         if str(e.get("k", "")).startswith(("milestone:", "levelup:")) or e.get("k") == "birthday"]
             if specials:
-                surprise = f"\n【惊喜时刻】今日触发：{'；'.join(specials)}（自然提一次即可）。"
+                surprise = f"\n【惊喜时刻】今日触发：{'；'.join(specials)}（仅当上文尚未提过时自然提一次，已提过则勿再重复）。"
             memory_blocks.append((1,
                 f"【好感度唯一真值】当前 {aff['score']:.1f}/100，{aff['level']} Lv.{aff.get('lv', 1)}。语气：{aff['tone']}\n"
                 f"仅在明显被暖到或冒犯时调 `adjust_affinity`（±5内），且必须先调工具成功后才能口头宣称加减分；问好感度/明细/趋势时必查 `query_affinity`/`query_affinity_history`（先 tool_search 加载），勿信历史过期数字。"
@@ -311,7 +311,8 @@ Agent Execution Rules:
     persona_reminder = (
         f"\n\n【本轮人格口吻锚点】\n"
         f"- 当前扮演「{persona_display_name}」(ID: {persona_id})：{persona_voice_anchor}\n"
-        f"- 严禁被工具输出带偏成研报/客服腔，必须全程用「{persona_display_name}」的语气、称谓、口癖自然作答。"
+        f"- 严禁被工具输出带偏成研报/客服腔，必须全程用「{persona_display_name}」的语气、称谓、口癖自然作答。\n"
+        f"- 说完核心内容直接利落收口，严禁在结尾附带“要是你/您/老师愿意，我可以顺手/继续帮你……”“需要的话我还能……”“要不要我下一步……”等 AI 客服推销式尾巴。"
     )
 
     ephemeral_turn_context = f"<system-reminder>\n{turn_header}{memory_section}{persona_reminder}\n</system-reminder>"
