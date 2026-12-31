@@ -494,6 +494,66 @@ class TestPromptCachingArchitecture(unittest.TestCase):
         skill_obs = {"result": "S" * 8000}
         self.assertEqual(len(_truncate_tool_output("skill_gpt_image_prompting", skill_obs)["result"]), 8000)
 
+    def test_live_interturn_chatter_and_affinity_never_evicted_by_huge_user_facts(self):
+        import os
+        import tempfile
+        import time as _time
+        from runtime import context as rt_context
+        from store.affinity_store import AffinityStore
+        from store.database import Database
+        from store.message_store import MessageStore
+        from store.state_store import StateStore
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(os.path.join(td, "test_prio.sqlite"))
+            try:
+                state = StateStore(db)
+                mstore = MessageStore(db)
+                aff_store = AffinityStore(state)
+
+                # Seed 100 verbose facts (>5,000 chars!) for this user
+                huge_facts = [f"第{i:03d}条历史记忆事实：用户非常关注黄金和宏观市场波动以及各种细节参数说明" for i in range(100)]
+                state.set("memory", "user_3289982745", "facts", huge_facts)
+
+                # Seed live inter-turn group chatter right before current message
+                now = _time.time()
+                mstore.ingest(
+                    frontend="onebot", group_id="g_live", user_id="u_other", user_name="群友甲",
+                    text="这集我有点不敢看了，6.4去哪了", message_id="m_prev", timestamp=now - 30,
+                )
+
+                old_db = getattr(rt_context, "db", None)
+                old_ms = getattr(rt_context, "msg_store", None)
+                old_aff = getattr(rt_context, "affinity_store", None)
+                rt_context.db = db
+                rt_context.msg_store = mstore
+                rt_context.affinity_store = aff_store
+                try:
+                    msg = _make_msg("3289982745", "故事会大王", gid="g_live")
+                    _, eph = build_prompt_parts(
+                        msg,
+                        state,
+                        model_name="gpt-5.4",
+                        max_steps=10,
+                        tools=[],
+                        recent_media_context="【近期聊天图片参考】\n- [图1]: https://img.example/1.png",
+                    )
+                finally:
+                    rt_context.db = old_db
+                    rt_context.msg_store = old_ms
+                    rt_context.affinity_store = old_aff
+
+                # Live group chatter, recent media, and live affinity MUST NEVER be evicted!
+                self.assertIn("【两次交互之间的群聊现场发言】", eph)
+                self.assertIn("这集我有点不敢看了", eph)
+                self.assertIn("【近期聊天图片参考】", eph)
+                self.assertIn("【好感度唯一真值】", eph)
+                # Huge user_facts MUST be capped to recent facts rather than consuming 5,000+ chars
+                self.assertIn("第099条历史记忆事实", eph)
+                self.assertNotIn("第000条历史记忆事实", eph)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

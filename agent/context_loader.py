@@ -324,7 +324,7 @@ def load_interturn_chatter(
     scope_key: str,
     current_msg_id: str = "",
     current_ts: float | None = None,
-    max_messages: int = 15,
+    max_messages: int = 20,
     max_lookback_seconds: float = 7200.0,
 ) -> list[str]:
     """Retrieve raw group messages between the previous agent interaction and current message.
@@ -417,7 +417,7 @@ def load_interturn_chatter(
     return lines
 
 
-def trim_memory_blocks(blocks: list[tuple[int, str]], budget_chars: int = 3500) -> list[str]:
+def trim_memory_blocks(blocks: list[tuple[int, str]], budget_chars: int = 4200) -> list[str]:
     """Keep blocks under a total char budget; lower priority number = kept first.
 
     Original relative order is preserved in the output. When the budget runs

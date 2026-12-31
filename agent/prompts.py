@@ -195,16 +195,27 @@ Agent Execution Rules:
 
     memory_blocks: list[tuple[int, str]] = []
 
-    # Ephemeral recent chat media (never persisted into conversations)
+    # Ephemeral recent chat media (live immediate context — prio 0, never evicted by stale memory)
     if recent_media_context:
-        memory_blocks.append((1, recent_media_context))
+        memory_blocks.append((0, recent_media_context))
 
-    # User memory (existing stale affinity-stat facts are hidden at injection time)
+    # User memory (existing stale affinity-stat facts are hidden; cap to newest facts within ~900 chars
+    # so prolific legacy facts can never starve live interturn chatter or affinity truth)
     from store.affinity_store import is_affinity_stat_text
     user_facts = [f for f in user_facts if not is_affinity_stat_text(f)]
     if user_facts:
-        facts_str = "\n".join(f"- {f}" for f in user_facts)
-        memory_blocks.append((1, f"【关于该用户的长期记忆】\n{facts_str}"))
+        selected_facts: list[str] = []
+        used_chars = 0
+        for fact in reversed(user_facts):
+            line = f"- {fact}"
+            if selected_facts and (len(selected_facts) >= 18 or used_chars + len(line) + 1 > 900):
+                break
+            selected_facts.append(line)
+            used_chars += len(line) + 1
+        selected_facts.reverse()
+        omitted_cnt = len(user_facts) - len(selected_facts)
+        header = f"【关于该用户的长期记忆】（显示最近 {len(selected_facts)}/{len(user_facts)} 条）" if omitted_cnt > 0 else "【关于该用户的长期记忆】"
+        memory_blocks.append((1, f"{header}\n" + "\n".join(selected_facts)))
 
     # User profile & affinity (per-user workspace, keyed by normalized primary uid)
     try:
@@ -220,7 +231,7 @@ Agent Execution Rules:
                         if str(e.get("k", "")).startswith(("milestone:", "levelup:")) or e.get("k") == "birthday"]
             if specials:
                 surprise = f"\n【惊喜时刻】今日触发：{'；'.join(specials)}（仅当上文尚未提过时自然提一次，已提过则勿再重复）。"
-            memory_blocks.append((1,
+            memory_blocks.append((0,
                 f"【好感度唯一真值】当前 {aff['score']:.1f}/100，{aff['level']} Lv.{aff.get('lv', 1)}。语气：{aff['tone']}\n"
                 f"仅在明显被暖到或冒犯时调 `adjust_affinity`（±5内），且必须先调工具成功后才能口头宣称加减分；问好感度/明细/趋势时必查 `query_affinity`/`query_affinity_history`（先 tool_search 加载），勿信历史过期数字。"
                 + surprise
@@ -258,16 +269,24 @@ Agent Execution Rules:
 
         group_block = []
         if group_facts:
-            facts_str = "\n".join(f"- {f}" for f in group_facts)
-            group_block.append(f"【群长期记忆】\n{facts_str}")
+            selected_gf: list[str] = []
+            used_gf = 0
+            for gf in reversed(group_facts):
+                line = f"- {gf}"
+                if selected_gf and (len(selected_gf) >= 12 or used_gf + len(line) + 1 > 700):
+                    break
+                selected_gf.append(line)
+                used_gf += len(line) + 1
+            selected_gf.reverse()
+            group_block.append("【群长期记忆】\n" + "\n".join(selected_gf))
         if topics:
             topics_str = "\n".join(f"- {t}" for t in topics)
             group_block.append(f"【群近期话题】\n{topics_str}")
 
         if group_block:
-            memory_blocks.append((2, "\n\n".join(group_block)))
+            memory_blocks.append((1, "\n\n".join(group_block)))
 
-        # Ambient inter-turn chatter + digest + FTS retrieval (best-effort)
+        # Ambient inter-turn chatter (prio 0: LIVE immediate group messages — NEVER evict!)
         try:
             from runtime import context as rt_context
             if getattr(rt_context, "msg_store", None) is not None and getattr(rt_context, "db", None) is not None:
@@ -285,7 +304,7 @@ Agent Execution Rules:
                         "【两次交互之间的群聊现场发言】\n"
                         + "\n".join(f"- {l}" for l in interturn)
                     )
-                    memory_blocks.append((2, interturn_text))
+                    memory_blocks.append((0, interturn_text))
 
             if getattr(rt_context, "group_digest_store", None) is not None:
                 digest_lines = rt_context.group_digest_store.get_lines(msg.context.group_id)
@@ -303,7 +322,7 @@ Agent Execution Rules:
     if memory_blocks:
         from agent.context_loader import trim_memory_blocks
         from config import get_context_config
-        budget = int(get_context_config().get("budget_chars", 3500))
+        budget = int(get_context_config().get("budget_chars", 4200))
         trimmed = trim_memory_blocks(memory_blocks, budget)
         if trimmed:
             memory_section = "\n\n" + "\n\n".join(trimmed)
