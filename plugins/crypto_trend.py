@@ -576,10 +576,32 @@ def fetch_gate_klines(symbol: str, interval: str = "1d", limit: int = 300) -> tu
     if not data:
         raise ValueError(f"Gate.io 无可用数据: {contract}")
 
-    df = pd.DataFrame(data).iloc[:, :6]
-    df.columns = ["Open time", "Volume", "Close", "High", "Low", "Open"]
-    df["Open time"] = pd.to_datetime(df["Open time"].astype(int), unit="s")
+    if isinstance(data[0], dict):
+        # Gate.io Futures returns dicts: {"t", "o", "h", "l", "c", "v", "sum"} (key order is NOT fixed!)
+        rows = [
+            {
+                "Open time": r["t"],
+                "Open": r["o"],
+                "High": r["h"],
+                "Low": r["l"],
+                "Close": r["c"],
+                "Volume": r.get("v", r.get("sum", 0)),
+            }
+            for r in data
+            if isinstance(r, dict) and all(k in r for k in ("t", "o", "h", "l", "c"))
+        ]
+        if not rows:
+            raise ValueError(f"Gate.io 合约返回格式异常: {contract}")
+        df = pd.DataFrame(rows)
+    else:
+        # Gate.io Spot returns positional lists: [t, quote_vol, close, high, low, open, base_vol, is_closed]
+        df = pd.DataFrame(data).iloc[:, :6]
+        df.columns = ["Open time", "Volume", "Close", "High", "Low", "Open"]
+        df = df[["Open time", "Open", "High", "Low", "Close", "Volume"]]
+
+    df["Open time"] = pd.to_datetime(pd.to_numeric(df["Open time"]).astype("int64"), unit="s")
     df.set_index("Open time", inplace=True)
+    df.sort_index(inplace=True)
     numeric_cols = ["Open", "High", "Low", "Close", "Volume"]
     df[numeric_cols] = df[numeric_cols].astype(float)
     return df, source
@@ -827,6 +849,26 @@ def compute_timeframe_indicators(df: pd.DataFrame, indicator_spec: dict | None =
 # Text Formatting
 # -------------------------------------------------------------
 
+def fmt_price(val: float) -> str:
+    """Adaptive price formatter so low-priced tokens (e.g. 0.0328, 0.00001234) keep meaningful digits."""
+    try:
+        v = float(val)
+    except Exception:
+        return str(val)
+    av = abs(v)
+    if av == 0:
+        return "0.00"
+    if av >= 10:
+        return f"{v:,.2f}"
+    if av >= 1:
+        return f"{v:,.3f}"
+    if av >= 0.01:
+        return f"{v:.4f}"
+    if av >= 0.0001:
+        return f"{v:.6f}"
+    return f"{v:.8f}"
+
+
 def format_human_compact_text(symbol: str, intervals: list[str], tf_data_dict: dict, source_label: str = "Gate 合约", indicator_spec: dict | None = None) -> str:
     """Format a clean, concise 3-5 line summary for human group chats."""
     first_iv = intervals[0] if intervals[0] in tf_data_dict else next(iter(tf_data_dict))
@@ -841,15 +883,15 @@ def format_human_compact_text(symbol: str, intervals: list[str], tf_data_dict: d
         sig_str = f" | ⚠️ {info['signal_tag']}" if info.get("signal_tag") else ""
         if has_vegas:
             return (
-                f"【{symbol} ({iv.upper()}) Vegas 隧道】现价: {current_price:,.2f} USDT ({source_label})\n"
-                f"• 状态: {info['status_short']}{sig_str} | EMA12: {info['ema12']:,.2f}\n"
-                f"• 隧道({info['key_type']}): {info['tunnel_bot']:,.2f} ~ {info['tunnel_top']:,.2f} (距{info['key_type']}: {dist_str})\n"
+                f"【{symbol} ({iv.upper()}) Vegas 隧道】现价: {fmt_price(current_price)} USDT ({source_label})\n"
+                f"• 状态: {info['status_short']}{sig_str} | EMA12: {fmt_price(info['ema12'])}\n"
+                f"• 隧道({info['key_type']}): {fmt_price(info['tunnel_bot'])} ~ {fmt_price(info['tunnel_top'])} (距{info['key_type']}: {dist_str})\n"
                 f"• 指标: RSI {info['rsi']:.1f} ({info['rsi_desc']}) | MACD {info['macd_desc']}"
             )
         else:
-            mas_str = " | ".join(f"{format_ma_label(k)}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:4]) or "均线已计算"
+            mas_str = " | ".join(f"{format_ma_label(k)}: {fmt_price(v)}" for k, v in list(info.get('mas', {}).items())[:4]) or "均线已计算"
             return (
-                f"【{symbol} ({iv.upper()}) 均线分析】现价: {current_price:,.2f} USDT ({source_label})\n"
+                f"【{symbol} ({iv.upper()}) 均线分析】现价: {fmt_price(current_price)} USDT ({source_label})\n"
                 f"• 状态: {info['status_short']}\n"
                 f"• 均线: {mas_str}\n"
                 f"• 指标: RSI {info['rsi']:.1f} ({info['rsi_desc']}) | MACD {info['macd_desc']}"
@@ -858,7 +900,7 @@ def format_human_compact_text(symbol: str, intervals: list[str], tf_data_dict: d
     # Multi-interval compact bullet points
     title = f"【{symbol} Vegas 隧道关键位】" if has_vegas else f"【{symbol} 均线走势关键位】"
     lines = [
-        f"{title}当前价: {current_price:,.2f} USDT ({source_label})"
+        f"{title}当前价: {fmt_price(current_price)} USDT ({source_label})"
     ]
     for iv in intervals:
         if iv not in tf_data_dict:
@@ -868,10 +910,10 @@ def format_human_compact_text(symbol: str, intervals: list[str], tf_data_dict: d
         sig_str = f" | {info['signal_tag']}" if info.get("signal_tag") else ""
         if has_vegas:
             lines.append(
-                f"• {iv.upper()}: {info['status_short']} | 隧道({info['key_type']}): {info['tunnel_bot']:,.2f} ~ {info['tunnel_top']:,.2f} ({dist_str}) | RSI {info['rsi']:.1f}{sig_str}"
+                f"• {iv.upper()}: {info['status_short']} | 隧道({info['key_type']}): {fmt_price(info['tunnel_bot'])} ~ {fmt_price(info['tunnel_top'])} ({dist_str}) | RSI {info['rsi']:.1f}{sig_str}"
             )
         else:
-            mas_str = " | ".join(f"{format_ma_label(k)}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:3])
+            mas_str = " | ".join(f"{format_ma_label(k)}: {fmt_price(v)}" for k, v in list(info.get('mas', {}).items())[:3])
             lines.append(
                 f"• {iv.upper()}: {info['status_short']} | {mas_str} | RSI {info['rsi']:.1f}"
             )
@@ -889,7 +931,7 @@ def format_agent_detailed_text(symbol: str, tf_data_dict: dict, source_label: st
     ind_title = "Vegas 隧道" if has_vegas else "多级别均线"
     lines = [
         f"【{symbol} {ind_title}多级别动态支撑压力分析】",
-        f"当前价格: {current_price:,.2f} USDT (数据源: {source_label})",
+        f"当前价格: {fmt_price(current_price)} USDT (数据源: {source_label})",
         ""
     ]
     groups = [
@@ -907,10 +949,10 @@ def format_agent_detailed_text(symbol: str, tf_data_dict: dict, source_label: st
             dist_str = f"+{info['dist_pct']:.2f}%" if info['dist_pct'] > 0 else f"{info['dist_pct']:.2f}%"
             lines.append(f"📊 {iv.upper()}:")
             if has_vegas:
-                lines.append(f"  • 状态: {info['status_short']}{sig_str} | EMA12: {info['ema12']:,.2f}")
-                lines.append(f"  • Vegas 隧道({info['key_type']}): {info['tunnel_bot']:,.2f} ~ {info['tunnel_top']:,.2f} (距{info['key_type']}: {dist_str})")
+                lines.append(f"  • 状态: {info['status_short']}{sig_str} | EMA12: {fmt_price(info['ema12'])}")
+                lines.append(f"  • Vegas 隧道({info['key_type']}): {fmt_price(info['tunnel_bot'])} ~ {fmt_price(info['tunnel_top'])} (距{info['key_type']}: {dist_str})")
             else:
-                mas_str = " | ".join(f"{format_ma_label(k)}: {v:,.1f}" for k, v in list(info.get('mas', {}).items())[:4])
+                mas_str = " | ".join(f"{format_ma_label(k)}: {fmt_price(v)}" for k, v in list(info.get('mas', {}).items())[:4])
                 lines.append(f"  • 状态: {info['status_short']} | 均线: {mas_str}")
             lines.append(f"  • 指标: RSI {info['rsi']:.1f} ({info['rsi_desc']}) | MACD {info['macd_desc']}")
         lines.append("")
@@ -930,13 +972,13 @@ def format_agent_detailed_text(symbol: str, tf_data_dict: dict, source_label: st
 
         if "1d" in tf_data_dict:
             d = tf_data_dict["1d"]["info"]
-            lines.append(f"  • 1D 大周期防线: {d['tunnel_bot']:,.2f} ~ {d['tunnel_top']:,.2f} ({d['key_type']})")
+            lines.append(f"  • 1D 大周期防线: {fmt_price(d['tunnel_bot'])} ~ {fmt_price(d['tunnel_top'])} ({d['key_type']})")
         if "4h" in tf_data_dict:
             h4 = tf_data_dict["4h"]["info"]
-            lines.append(f"  • 4H 日内波段防线: {h4['tunnel_bot']:,.2f} ~ {h4['tunnel_top']:,.2f} ({h4['key_type']})")
+            lines.append(f"  • 4H 日内波段防线: {fmt_price(h4['tunnel_bot'])} ~ {fmt_price(h4['tunnel_top'])} ({h4['key_type']})")
         if "15m" in tf_data_dict:
             m15 = tf_data_dict["15m"]["info"]
-            lines.append(f"  • 15M 短线防线: {m15['tunnel_bot']:,.2f} ~ {m15['tunnel_top']:,.2f} ({m15['key_type']})")
+            lines.append(f"  • 15M 短线防线: {fmt_price(m15['tunnel_bot'])} ~ {fmt_price(m15['tunnel_top'])} ({m15['key_type']})")
 
     return "\n".join(lines).strip()
 
@@ -1073,9 +1115,9 @@ def draw_adaptive_grid_chart(symbol: str, intervals: list[str], tf_dict: dict, o
         dist_str = f"+{info['dist_pct']:.2f}%" if info['dist_pct'] > 0 else f"{info['dist_pct']:.2f}%"
         title_color = COLORS['bull'] if '多头' in info['status_short'] else (COLORS['bear'] if '空头' in info['status_short'] else '#FFD700')
         if has_vegas:
-            title_text = f"[{iv.upper()}] 现价: {info['close']:,.2f} | 隧道: {info['tunnel_bot']:,.1f}~{info['tunnel_top']:,.1f} | {info['status_short']} ({dist_str})"
+            title_text = f"[{iv.upper()}] 现价: {fmt_price(info['close'])} | 隧道: {fmt_price(info['tunnel_bot'])}~{fmt_price(info['tunnel_top'])} | {info['status_short']} ({dist_str})"
         else:
-            title_text = f"[{iv.upper()}] 现价: {info['close']:,.2f} | {info['status_short']}"
+            title_text = f"[{iv.upper()}] 现价: {fmt_price(info['close'])} | {info['status_short']}"
 
         ax.set_title(title_text, fontsize=9.5, fontweight='bold', color=title_color, pad=6)
 
@@ -1095,7 +1137,7 @@ def draw_adaptive_grid_chart(symbol: str, intervals: list[str], tf_dict: dict, o
     source_str = f"  |  {source_label}" if source_label else ""
     indicator_title = "Vegas 隧道" if has_vegas else "多级别均线"
     fig.suptitle(
-        f"{symbol} {indicator_title}动态支撑压力 ({interval_str})  |  现价: {latest_price:,.2f} USDT{source_str}",
+        f"{symbol} {indicator_title}动态支撑压力 ({interval_str})  |  现价: {fmt_price(latest_price)} USDT{source_str}",
         fontsize=14, fontweight="bold", color="#FFFFFF", y=suptitle_y
     )
     fig.savefig(out_path, dpi=150, facecolor=COLORS["bg"], bbox_inches="tight", pad_inches=0.2)
@@ -1225,7 +1267,7 @@ def draw_single_chart(symbol: str, interval: str, source: str, df: pd.DataFrame,
     sign = "+" if pct >= 0 else ""
     title_color = COLORS["bull"] if pct >= 0 else COLORS["bear"]
     fig.suptitle(
-        f"{symbol}  |  {last_close:,.2f}  ({sign}{pct:.1f}%)  |  {interval}  |  {source}",
+        f"{symbol}  |  {fmt_price(last_close)}  ({sign}{pct:.1f}%)  |  {interval}  |  {source}",
         fontsize=16, fontweight="bold", color=title_color, y=0.97,
     )
     fig.savefig(out_path, dpi=150, facecolor=COLORS["bg"], bbox_inches="tight", pad_inches=0.3)

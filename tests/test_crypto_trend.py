@@ -342,6 +342,46 @@ class TestCryptoTrend(unittest.TestCase):
             except Exception:
                 pass
 
+    @patch("plugins.crypto_trend.requests.get")
+    def test_fetch_gate_klines_futures_dicts_and_spot_lists(self, mock_get):
+        from unittest.mock import MagicMock
+        from plugins.crypto_trend import fetch_gate_klines
+
+        # 1. Gate.io Futures returns dicts whose first key is 'o' (NOT 't')
+        fut_resp = MagicMock(status_code=200)
+        fut_resp.json.return_value = [
+            {"o": "0.0247", "v": 40707, "t": 1798729200, "c": "0.0252", "l": "0.0246", "h": "0.0253", "sum": "10191.094"},
+            {"o": "0.0252", "v": 99752, "t": 1798732800, "c": "0.0261", "l": "0.0251", "h": "0.0266", "sum": "25755.299"},
+        ]
+        mock_get.return_value = fut_resp
+
+        df_fut, src_fut = fetch_gate_klines("RITUAL", "1h", limit=2)
+        self.assertEqual(src_fut, "Gate.io 合约")
+        self.assertEqual(len(df_fut), 2)
+        self.assertAlmostEqual(df_fut["Open"].iloc[0], 0.0247)
+        self.assertAlmostEqual(df_fut["High"].iloc[0], 0.0253)
+        self.assertAlmostEqual(df_fut["Low"].iloc[0], 0.0246)
+        self.assertAlmostEqual(df_fut["Close"].iloc[0], 0.0252)
+        self.assertAlmostEqual(df_fut["Volume"].iloc[0], 40707.0)
+
+        # 2. Gate.io Spot fallback returns positional list rows: [t, quote_vol, close, high, low, open, ...]
+        empty_fut = MagicMock(status_code=200)
+        empty_fut.json.return_value = []
+        spot_resp = MagicMock(status_code=200)
+        spot_resp.json.return_value = [
+            ["1798729200", "23566.32", "0.0252", "0.0254", "0.02461", "0.02487", "941726", "true"],
+        ]
+        mock_get.side_effect = [empty_fut, spot_resp]
+
+        df_spot, src_spot = fetch_gate_klines("RITUAL", "1h", limit=1)
+        self.assertEqual(src_spot, "Gate.io 现货")
+        self.assertEqual(len(df_spot), 1)
+        self.assertAlmostEqual(df_spot["Open"].iloc[0], 0.02487)
+        self.assertAlmostEqual(df_spot["High"].iloc[0], 0.0254)
+        self.assertAlmostEqual(df_spot["Low"].iloc[0], 0.02461)
+        self.assertAlmostEqual(df_spot["Close"].iloc[0], 0.0252)
+        self.assertAlmostEqual(df_spot["Volume"].iloc[0], 23566.32)
+
 
 if __name__ == "__main__":
     unittest.main()
