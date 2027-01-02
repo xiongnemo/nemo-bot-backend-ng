@@ -7,6 +7,8 @@ import numpy as np
 
 from core.recording_message import RecordingMessage
 from plugins.liq_heatmap import (
+    _bin_orderbook_walls,
+    aggregate_exchange_bundles,
     bot_execute,
     compute_liquidation_heatmap,
     fetch_coinglass_v4_heatmap,
@@ -18,7 +20,13 @@ from plugins.liq_heatmap import (
 )
 
 
-def _make_mock_bundle(n_bars: int = 80, base_price: float = 50000.0) -> dict:
+def _make_mock_bundle(
+    n_bars: int = 80,
+    base_price: float = 50000.0,
+    exchange: str = "binance",
+    short_code: str = "BN",
+    oi_usd: float = 5_100_000_000.0,
+) -> dict:
     times = np.array([1798600000 + i * 1800 for i in range(n_bars)], dtype=np.int64)
     opens = np.array([base_price + np.sin(i / 6.0) * base_price * 0.03 for i in range(n_bars)], dtype=float)
     closes = opens + np.cos(np.arange(n_bars) / 4.0) * base_price * 0.008
@@ -26,11 +34,13 @@ def _make_mock_bundle(n_bars: int = 80, base_price: float = 50000.0) -> dict:
     lows = np.minimum(opens, closes) - base_price * 0.006
     quote_vols = np.full(n_bars, 45_000_000.0, dtype=float)
     taker_buy = quote_vols * 0.52
-    oi_series = np.linspace(4_500_000_000.0, 5_100_000_000.0, n_bars)
+    oi_series = np.linspace(oi_usd * 0.88, oi_usd, n_bars)
     long_bias = np.full(n_bars, 0.54, dtype=float)
+    curr = float(closes[-1])
     return {
-        "exchange": "binance",
-        "exchange_label": "Binance 永续",
+        "exchange": exchange,
+        "short_code": short_code,
+        "exchange_label": f"{exchange.upper()} 永续",
         "pair": "BTCUSDT",
         "times": times,
         "opens": opens,
@@ -47,6 +57,10 @@ def _make_mock_bundle(n_bars: int = 80, base_price: float = 50000.0) -> dict:
         "top_ls_ratio": 1.42,
         "max_leverage": 100,
         "mmr": 0.005,
+        "orderbook": {
+            "bids": [(curr * 0.985, 12_000_000.0), (curr * 0.97, 8_000_000.0)],
+            "asks": [(curr * 1.015, 15_000_000.0), (curr * 1.03, 9_000_000.0)],
+        },
     }
 
 
@@ -121,9 +135,9 @@ class TestLiqHeatmap(unittest.TestCase):
         self.assertEqual(mock_get.call_args.kwargs["headers"]["CG-API-KEY"], "test-key")
 
     @patch("plugins.liq_heatmap._fetch_marginpad_telemetry")
-    @patch("plugins.liq_heatmap._fetch_binance_bundle")
-    def test_bot_execute_end_to_end_and_error_format(self, mock_bn, mock_mp):
-        mock_bn.return_value = _make_mock_bundle(n_bars=60, base_price=47000.0)
+    def test_bot_execute_end_to_end_and_error_format(self, mock_mp):
+        b_bn = _make_mock_bundle(n_bars=60, base_price=47000.0, exchange="binance", short_code="BN", oi_usd=5_000_000_000.0)
+        b_hl = _make_mock_bundle(n_bars=60, base_price=47000.0, exchange="hyperliquid", short_code="HL", oi_usd=2_000_000_000.0)
         mock_mp.return_value = {
             "liq_24h_long": 197_000_000.0,
             "liq_24h_short": 42_000_000.0,
@@ -131,27 +145,36 @@ class TestLiqHeatmap(unittest.TestCase):
             "clusters": [],
             "has_real_liq": True,
         }
-        rec = RecordingMessage({
-            "frontend": "onebot",
-            "context": {"group_id": "902512889", "user_id": "123", "user_name": "tester"},
-            "request": {"command": "爆仓图", "args": "BTC 3d", "is_agent": False},
-        })
-        bot_execute(rec, {})
-        self.assertEqual(len(rec.outbox), 1)
-        action = rec.outbox[0]
-        self.assertIn("BTC 清算热力图 (3D)", action.text)
-        self.assertIn("上方空单磁吸", action.text)
-        self.assertIn("下方多单磁吸", action.text)
-        self.assertTrue(action.photo_url and os.path.exists(action.photo_url))
-        try:
-            os.remove(action.photo_url)
-        except Exception:
-            pass
+        fake_fetchers = {
+            "binance": MagicMock(return_value=b_bn),
+            "okx": MagicMock(side_effect=ValueError("no okx")),
+            "bitget": MagicMock(side_effect=ValueError("no bg")),
+            "gate": MagicMock(side_effect=ValueError("no gate")),
+            "hyperliquid": MagicMock(return_value=b_hl),
+        }
+        with patch.dict("plugins.liq_heatmap.EXCHANGE_FETCHERS", fake_fetchers, clear=True):
+            rec = RecordingMessage({
+                "frontend": "onebot",
+                "context": {"group_id": "902512889", "user_id": "123", "user_name": "tester"},
+                "request": {"command": "爆仓图", "args": "BTC 3d", "is_agent": False},
+            })
+            bot_execute(rec, {})
+            self.assertEqual(len(rec.outbox), 1)
+            action = rec.outbox[0]
+            self.assertIn("BTC 清算热力图 (3D)", action.text)
+            self.assertIn("全网 2 所聚合 (BN·HL)", action.text)
+            self.assertIn("实时盘口墙", action.text)
+            self.assertEqual(rec.payload["exchanges_used"], ["BN", "HL"])
+            self.assertAlmostEqual(rec.payload["oi_usd"], 7_000_000_000.0, delta=1.0)
+            self.assertTrue(action.photo_url and os.path.exists(action.photo_url))
+            try:
+                os.remove(action.photo_url)
+            except Exception:
+                pass
 
-        # 404 formatted error when symbol unavailable everywhere
-        mock_bn.side_effect = ValueError("not found")
-        with patch("plugins.liq_heatmap._fetch_gate_bundle", side_effect=ValueError("no gate")), \
-             patch("plugins.liq_heatmap._fetch_okx_bundle", side_effect=ValueError("no okx")):
+        # 404 formatted error when symbol unavailable on all exchanges
+        all_fail = {k: MagicMock(side_effect=ValueError("not found")) for k in fake_fetchers}
+        with patch.dict("plugins.liq_heatmap.EXCHANGE_FETCHERS", all_fail, clear=True):
             rec_err = RecordingMessage({
                 "frontend": "onebot",
                 "context": {"group_id": "902512889", "user_id": "123", "user_name": "tester"},
@@ -159,6 +182,26 @@ class TestLiqHeatmap(unittest.TestCase):
             })
             bot_execute(rec_err, {})
             self.assertTrue(rec_err.outbox[0].text.startswith("404: nemo: "))
+
+    def test_multi_exchange_aggregation_and_orderbook_wall_binning(self):
+        b1 = _make_mock_bundle(n_bars=40, base_price=50000.0, exchange="binance", short_code="BN", oi_usd=4_000_000_000.0)
+        b2 = _make_mock_bundle(n_bars=40, base_price=50000.0, exchange="okx", short_code="OKX", oi_usd=2_000_000_000.0)
+        b2["funding_rate"] = 0.00030
+        agg = aggregate_exchange_bundles([b1, b2], "3d")
+
+        self.assertEqual(agg["exchanges_used"], ["BN", "OKX"])
+        self.assertAlmostEqual(agg["oi_usd"], 6_000_000_000.0, delta=1.0)
+        # Volume summed across both venues
+        self.assertAlmostEqual(float(agg["quote_vols"][-1]), 90_000_000.0, delta=1.0)
+        # OI-weighted funding: (4B * 0.00012 + 2B * 0.00030) / 6B = 0.00018
+        self.assertAlmostEqual(agg["funding_rate"], 0.00018, places=6)
+        # Orderbook walls merged from both venues
+        y_vals = np.linspace(45000.0, 55000.0, 120)
+        ob = _bin_orderbook_walls(agg["orderbook"], y_vals, float(agg["closes"][-1]))
+        self.assertGreater(ob["total_bid_depth"], 30_000_000.0)
+        self.assertGreater(ob["total_ask_depth"], 40_000_000.0)
+        self.assertGreater(len(ob["ask_walls"]), 0)
+        self.assertGreater(len(ob["bid_walls"]), 0)
 
 
 if __name__ == "__main__":
