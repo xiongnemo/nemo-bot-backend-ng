@@ -10,44 +10,125 @@
 
 ## 🚀 Key Features
 
-- **🧠 Autonomous Agent Engine**: Built-in LLM Agent runner with ReAct reasoning, parallel tool calling, thought broadcasting, and dynamic context memory.
+- **🌐 Multi-Platform Adapters (Ingress & Egress)**: Native adapters for **QQ** (`OneBot V11`, `Satori HTTP`, `go-cqhttp HTTP/WS`, `QQ Official BotPy`), **Telegram** (Chat + Inline Query), **Discord**, **WeChat (`NTChat`)**, and **Console CLI**.
+- **🧠 Autonomous Agent Engine**: Built-in ReAct LLM Agent (`nemollm` supporting OpenAI/Responses API, Anthropic, Gemini & AxonHub with streaming/fallback), **deferred tool schema loading (`tool_search`)** for high KV-cache efficiency, dynamic personas/lore, and persistent multi-layer memory.
 - **⚡ Dual-Tier Executor Architecture**: 
-  - **`ThreadPoolExecutor`** (8 workers): Handles HTTP webhook ingress, routing, LLM reasoning loops, and message dispatching without blocking WSGI threads.
-  - **`ProcessPoolExecutor`** (20 workers): Sandbox isolation for executing synchronous or CPU-heavy plugin tools (e.g., image rendering, mathematical evaluation, data analysis).
-- **🔌 Unified Plugin Ecosystem**: Plugins in `plugins/` serve dual purposes: they can be triggered as traditional slash commands by humans or invoked dynamically as tools by the LLM Agent.
-- **🛡️ Robust Security & Exception Handling**: Centralized generic exception handling with standard HTTP/FTP status code mapping for clear user feedback and LLM self-correction.
-- **⏰ Built-in Scheduler & Reflection**: Support for cron-based background jobs, delayed task execution, and automated self-reflection cycles.
-- **🎨 Headless Multimodal Rendering**: High-fidelity LaTeX and Markdown to Image rendering via custom Matplotlib/Pillow engines with cross-platform CJK font fallbacks.
+  - **`ThreadPoolExecutor`** (8 dispatch threads): Handles HTTP webhook ingress, routing, LLM ReAct loops, background vision tagging, avatar caching, and message dispatching without blocking Flask WSGI threads.
+  - **`ProcessPoolExecutor`** (20 workers): Process-isolated execution for 50+ synchronous or CPU-heavy plugin tools (market K-line & liquidation heatmaps, paper trading, multimodal vision, image generation, LaTeX/Markdown rendering, etc.).
+- **📡 External Feed Push & Subscription Engine (`/api/feed`)**: Authenticated webhook ingress allowing external scripts (Jinshi, EQN News, Odaily, Gate, GitHub, GZCTF, etc.) to push real-time events into channels with wildcard allowlist/denylist filtering, SQLite archival, and fan-out broadcast.
+- **⏰ Built-in APScheduler Cron & Background Jobs**: Persisted in `data/jobs.sqlite` — daily Memory Reflection (`03:00`), Autonomous Meme Exploration (`03:30`), 30-second deterministic Paper Trading K-line sync (runs even in LLM maintenance mode), and dynamic user reminders.
+- **🔌 Unified Plugin & Skill Ecosystem**: Python plugins in `plugins/` work both as slash commands and Agent tools; Markdown SOP skills in `data/skills/` hot-load without restart; zero-downtime hot reload via `/api/reload` or `/reload`.
+- **🛡️ Robust Security & Exception Handling**: Centralized generic exception handling with HTTP/FTP status code mapping, superuser permission isolation, guest/maintenance mode (`SystemControl`), and HTTP 304 / remote-ID conditional avatar caching.
 
 ---
 
 ## 🏗️ Architecture Overview
 
 ```mermaid
-graph TD
-    subgraph Ingress [Frontend Adapters]
-        OneBot[OneBot V11/V12]
-        Satori[Satori Protocol]
-        Telegram[Telegram Bot]
+flowchart TD
+    subgraph Frontends["Chat Frontends & Adapters"]
+        QQ["QQ Frontends (OneBot V11 / Satori / go-cqhttp / BotPy)"]
+        TG["Telegram Bot (Chat & Inline Query)"]
+        DC["Discord Bot"]
+        WX["WeChat (NTChat) & Console CLI"]
     end
 
-    subgraph Core [Backend NG Core]
-        Router[Router & Ruleset]
-        Agent[LLM Agent Runner]
-        State[SQLite WAL / StateStore]
+    subgraph External["External Push & Ops Triggers"]
+        Feeds["Feed Ingest Scripts (Jinshi / EQN / Odaily / Gate / GitHub / GZCTF)"]
+        Ops["Admin & Ops (/api/reload, /health)"]
     end
 
-    subgraph Workers [Execution Pools]
-        T_Pool[ThreadPool - 8 Workers]
-        P_Pool[ProcessPool - 20 Workers]
+    subgraph Gateway["HTTP Ingress Gateway (Flask)"]
+        Ingest["POST /ingest & /bot"]
+        Inline["POST /api/inline"]
+        FeedAPI["POST /api/feed & /api/channel"]
+        ReloadAPI["POST /api/reload"]
     end
 
-    OneBot & Satori & Telegram --> Router
-    Router -->|Command / Rule Match| P_Pool
-    Router -->|Natural Language / AI Escalation| Agent
-    Agent -->|ReAct Tool Calling| P_Pool
-    Agent & Router <--> State
+    subgraph Core["Backend NG Core"]
+        BgHooks["Async Ingest Hooks (VisionTagger + AvatarCache 304)"]
+        Router["Router, Ruleset & SystemControl"]
+        Agent["LLM Agent Runner (ReAct + tool_search + Persona/Lore)"]
+        FeedSvc["FeedService (Wildcard Allow/Deny Filter & Fan-out)"]
+        Sender["Unified Sender (Rate-Limited Adapter Egress)"]
+    end
+
+    subgraph Pools["Dual-Tier Execution Pools"]
+        TPool["ThreadPoolExecutor (8 Dispatch Threads)"]
+        PPool["ProcessPoolExecutor (20 Isolated Plugin Workers)"]
+    end
+
+    subgraph Scheduler["APScheduler Engine (data/jobs.sqlite)"]
+        Reflect["03:00 Daily: Memory Reflection"]
+        Explore["03:30 Daily: Bilibili Lore Exploration"]
+        PaperSync["Every 30s: Paper Trading K-Line Sync"]
+        UserJobs["User Reminders & Monitors"]
+    end
+
+    subgraph Storage["Persistence & Caches"]
+        SQLite["SQLite WAL (data/nemo.sqlite: Messages, State, Profiles, Feeds, PaperTrade)"]
+        Assets["Local Stores (personas/, data/skills/, data/avatars/)"]
+    end
+
+    QQ & TG & DC & WX --> Ingest
+    TG --> Inline
+    Feeds --> FeedAPI
+    Ops --> ReloadAPI
+
+    Ingest --> TPool
+    Inline --> PPool
+    FeedAPI --> FeedSvc
+    ReloadAPI -.-> Router
+
+    TPool --> BgHooks
+    TPool --> Router
+    Router -->|Command Match| PPool
+    Router -->|AI Escalation| Agent
+    Agent -->|Parallel Tool Calling| PPool
+
+    PPool --> Sender
+    Agent --> Sender
+    FeedSvc --> Sender
+    PaperSync & UserJobs --> Sender
+
+    Reflect & Explore -.->|"LLM Distillation"| SQLite
+    Explore -.->|"Lore Update & Reload"| Assets
+    PaperSync & UserJobs <--> SQLite
+
+    BgHooks & Router & Agent & FeedSvc <--> SQLite
+    Agent & BgHooks <--> Assets
+    Sender -->|"Adapter Egress (Text / Image / Voice / Reply)"| Frontends
 ```
+
+### Supported Platform Adapters (`adapters/`)
+
+| Platform | Adapter Module(s) | Capabilities |
+| :--- | :--- | :--- |
+| **QQ** | `onebot`, `satori_http`, `cqhttp`, `cqhttp_ws`, `botpy` | Group/DM text, images, voice, reply quoting, merged forward reader (`get_forward_msg`), rate-limited egress |
+| **Telegram** | `telegram` | Group/DM chat, media/sticker/GIF, reply threading, synchronous Inline Query (`/api/inline`), bot commands sync (`/api/tg_commands`) |
+| **Discord** | `discord` | Guild/DM chat, attachments, reply quoting, Bot API avatar sync |
+| **WeChat** | `ntchat` | Group/DM text & image delivery via NTChat |
+| **CLI** | `console` | Local terminal interactive testing & debugging |
+
+### HTTP Ingress & Push APIs (`app.py`)
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `POST /ingest` *(compat: `/bot`)* | Unified message entry point for all chat frontends; triggers async `MessageStore` logging, `VisionTagger`, and `AvatarCache` before routing |
+| `POST /api/inline` | Synchronous low-latency command evaluation for Telegram Inline Queries |
+| `POST /api/feed` | Token-authenticated webhook for external scripts to push news/alerts into channels (supports wildcard whitelist/blacklist filtering & subscriber broadcast) |
+| `POST /api/channel` | Dynamically create or register feed channels via webhook token |
+| `POST /api/reload` | Zero-downtime hot reload for routing rules, plugin workers, Agent tool registry, personas/lore, `FeedService`, `SystemControl`, and `AvatarCache` |
+| `GET /health` & `GET /api/tg_commands` | Health check and Telegram BotFather command list export |
+
+### Scheduled Background Jobs (`scheduler/`)
+
+| Schedule | Job ID | Description |
+| :--- | :--- | :--- |
+| Daily `03:00` | `system:reflection_job` | Distills past 24h chat logs into long-term user facts, group facts, and digests *(auto-skipped in LLM maintenance mode)* |
+| Daily `03:30` | `system:exploration_job` | Searches trending Bilibili topics & hot comments, distills memes into `personas/cyber_mate_lore.md` and hot-reloads *(auto-skipped in LLM maintenance mode)* |
+| Every `30s` | `system:paper_trading_sync` | Deterministic exchange K-line sync for simulated futures orders (limit fills, TP/SL, liquidations, direct reply to original order messages; runs independently of LLM maintenance mode) |
+| Dynamic / One-shot | `user_notification_job` & monitors | User-scheduled reminders created via chat/Agent plus optional cron monitors (GitHub, Jinshi, GZCTF) |
 
 ---
 

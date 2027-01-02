@@ -6,15 +6,17 @@
 
 系统自下而上分为四个主要层级：
 
-### 1.1 接入层 (Adapters)
-位于网络最外围，负责抹平各个不同聊天平台（如 WeChat, QQ, Telegram, Discord 等）的 API 差异。
-- 所有的 Adapter 会将各平台的原生事件转换为内部统一的 `Message` 对象。
-- 当处理完毕后，再将统一的返回动作转化为平台原生 API 发送出去。
+### 1.1 接入层与推送入口 (Adapters & HTTP Ingress)
+位于网络最外围，负责抹平各个不同聊天平台的 API 差异，并承接外部消息推送：
+- **聊天前端适配 (`adapters/`)**：支持 **QQ**（`onebot`、`satori_http`、`cqhttp`、`cqhttp_ws`、`botpy`）、**Telegram**（含同步 Inline Query `/api/inline`）、**Discord**、**WeChat (`ntchat`)** 及本地 **Console CLI**。
+- **统一消息入口 (`POST /ingest`)**：接收所有前端事件并转为内部 `Message` 对象，同时非阻塞触发消息落库、多模态后台视觉标注（`VisionTagger`）与多平台头像条件缓存（`AvatarCache`，支持 HTTP 304 / 远端 ID 校验）。
+- **外部资讯推送入口 (`POST /api/feed`, `POST /api/channel`)**：支持金十快讯、方程式新闻（EQN）、Odaily、Gate、GitHub、GZCTF 等外部采集脚本通过鉴权 Webhook 推入频道，经 `FeedService` 通配符黑白名单过滤后入库并扇出广播给订阅群聊/私聊。
+- **统一出站分发 (`runtime/sender.py`)**：所有插件回复、Agent 输出、资讯广播与定时任务推送均经由 `Sender` 按平台 Adapter 统一发送（并对 QQ 协议栈自动限流）。
 
-### 1.2 路由与执行层 (Routing & Executor)
-- 当系统收到统一的 `Message` 后，`routing/ruleset.py` 会进行初步判断。
-- 如果消息以特定前缀触发了传统 Plugin（插件），则直接由传统的逻辑代码接管并快速响应。
-- 否则，消息将被送入核心的 **Agent Runner** 进行智能决策。
+### 1.2 路由、双池执行与定时调度 (Routing, Dual-Pool & Scheduler)
+- **路由与管控 (`routing/ruleset.py`, `store/system_control.py`)**：先匹配传统 Plugin 指令前缀与别名，未命中且被唤醒时交由 **Agent Runner** 决策；支持全局维护模式与访客模式控制，并可通过 `POST /api/reload` 实现零重启热重载。
+- **双池隔离执行 (`runtime/executor.py`)**：`ThreadPoolExecutor`（8 线程）负责 HTTP 分发、Agent 推理循环与异步后台 Hook；`ProcessPoolExecutor`（20 进程）沙盒隔离执行 50+ Python 插件工具。
+- **持久化定时调度 (`scheduler/`)**：基于 APScheduler（持久化至 `data/jobs.sqlite`），内置每日 `03:00` 记忆反思（`reflection_job`）、每日 `03:30` B 站热梗自主探索（`exploration_job`）、每 `30s` 模拟盘确定性 K 线盯盘（`paper_trading_sync`，独立于 LLM 维护模式）以及动态用户提醒/监控任务。
 
 ### 1.3 核心中枢：Agent 引擎 (`agent/`)
 Agent 引擎是整个新架构的大脑（ReAct 架构）。
