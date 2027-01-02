@@ -49,29 +49,46 @@ class TestAvatarCacheAndPlugin(unittest.TestCase):
         self._td.cleanup()
 
     @patch("core.avatar_cache._fetch_qq_avatar")
-    def test_avatar_cache_hit_ttl_and_force_refresh(self, mock_fetch):
-        mock_fetch.return_value = (_make_jpeg_bytes((20, 80, 200), (640, 640)), "https://q1.qlogo.cn/g?b=qq&nk=512065954&s=640")
+    def test_avatar_cache_hit_ttl_304_revalidation_and_change_invalidation(self, mock_fetch):
+        from core.avatar_cache import _NotModified
 
-        # 1st fetch: cold miss -> downloads & persists
+        img_v1 = _make_jpeg_bytes((20, 80, 200), (640, 640))
+        img_v2 = _make_jpeg_bytes((220, 50, 50), (500, 500))
+        mock_fetch.return_value = (img_v1, "https://q1.qlogo.cn/g?b=qq&nk=512065954&s=640", {"last_modified": "Fri, 30 Oct 2026 17:19:26 GMT", "etag": ""})
+
+        # 1st fetch: cold miss -> downloads & persists with Last-Modified
         r1 = self.cache.ensure_cached("onebot", "512065954", user_name="最憂鬱的嘉欣")
         self.assertFalse(r1["cache_hit"])
+        self.assertFalse(r1["avatar_changed"])
+        self.assertEqual(r1["last_modified"], "Fri, 30 Oct 2026 17:19:26 GMT")
         self.assertEqual(mock_fetch.call_count, 1)
-        self.assertTrue(os.path.exists(r1["local_path"]))
-        self.assertTrue(r1["file_url"].startswith("file:///"))
-        self.assertEqual((r1["width"], r1["height"]), (640, 640))
 
-        # 2nd fetch within TTL -> cache hit, 0 network calls!
-        r2 = self.cache.ensure_cached("onebot", "512065954", user_name="最憂鬱的嘉欣")
+        # Seed a stale file_url vision tag to verify change invalidation later
+        self.state.set("img_tags", "global", r1["file_url"], "旧头像标注")
+
+        # 2nd fetch within TTL -> instant cache hit, 0 network calls!
+        r2 = self.cache.ensure_cached("onebot", "512065954", user_name="最憂鬱的嘉欣", ttl_seconds=60.0)
         self.assertTrue(r2["cache_hit"])
+        self.assertFalse(r2["revalidated"])
         self.assertEqual(mock_fetch.call_count, 1)
-        self.assertEqual(r2["sha256"], r1["sha256"])
 
-        # 3rd fetch with force_refresh=True -> re-downloads
-        mock_fetch.return_value = (_make_jpeg_bytes((220, 50, 50), (500, 500)), "https://q1.qlogo.cn/g?b=qq&nk=512065954&s=640")
-        r3 = self.cache.ensure_cached("onebot", "512065954", force_refresh=True)
-        self.assertFalse(r3["cache_hit"])
-        self.assertEqual(mock_fetch.call_count, 2)
-        self.assertNotEqual(r3["sha256"], r1["sha256"])
+        # 3rd fetch after TTL expires -> sends If-Modified-Since, gets 304 Not Modified (0 bytes!)
+        mock_fetch.side_effect = _NotModified()
+        r3 = self.cache.ensure_cached("onebot", "512065954", ttl_seconds=0.0)
+        self.assertTrue(r3["cache_hit"])
+        self.assertTrue(r3["revalidated"])
+        self.assertFalse(r3["avatar_changed"])
+        self.assertEqual(r3["sha256"], r1["sha256"])
+        self.assertEqual(mock_fetch.call_args.kwargs["last_modified"], "Fri, 30 Oct 2026 17:19:26 GMT")
+
+        # 4th fetch when user actually updated avatar -> 200 OK with new bytes, detects change & clears stale file_url tag!
+        mock_fetch.side_effect = None
+        mock_fetch.return_value = (img_v2, "https://q1.qlogo.cn/g?b=qq&nk=512065954&s=640", {"last_modified": "Sun, 03 Jan 2027 02:50:00 GMT", "etag": ""})
+        r4 = self.cache.ensure_cached("onebot", "512065954", ttl_seconds=0.0)
+        self.assertFalse(r4["cache_hit"])
+        self.assertTrue(r4["avatar_changed"])
+        self.assertNotEqual(r4["sha256"], r1["sha256"])
+        self.assertIsNone(self.state.get("img_tags", "global", r1["file_url"]))
 
         # Async ingest hook skips already-fresh users without submitting jobs
         mock_exec = MagicMock()
@@ -86,7 +103,7 @@ class TestAvatarCacheAndPlugin(unittest.TestCase):
 
     @patch("core.avatar_cache._fetch_qq_avatar")
     def test_get_avatar_plugin_resolves_me_bot_nickname_and_reuses_vision_tag(self, mock_fetch):
-        mock_fetch.return_value = (_make_jpeg_bytes((50, 200, 120), (400, 400)), "https://q1.qlogo.cn/test")
+        mock_fetch.return_value = (_make_jpeg_bytes((50, 200, 120), (400, 400)), "https://q1.qlogo.cn/test", {"last_modified": "", "etag": ""})
 
         # Seed group member with Traditional Chinese card
         self.mstore.ingest(

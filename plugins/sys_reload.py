@@ -64,9 +64,30 @@ def reload_system_control() -> bool:
     return False
 
 
-# Automatically reload FeedService and SystemControl when this module is reloaded
+def reload_avatar_cache() -> bool:
+    """Dynamically reloads core.avatar_cache and updates context.avatar_cache."""
+    try:
+        import sys
+        import importlib
+        import core.avatar_cache
+        importlib.reload(core.avatar_cache)
+        from core.avatar_cache import AvatarCache
+        from runtime import context
+        main_mod = sys.modules.get("__main__")
+        state_store = getattr(context, "state_store", None) or getattr(main_mod, "state_store", None)
+        if state_store:
+            context.avatar_cache = AvatarCache(state_store)
+            logger.info("Successfully hot-reloaded AvatarCache in live runtime process!")
+            return True
+    except Exception as e:
+        logger.exception("Failed to reload avatar_cache: %s", e)
+    return False
+
+
+# Automatically reload FeedService, SystemControl, and AvatarCache when this module is reloaded
 reload_feed_service()
 reload_system_control()
+reload_avatar_cache()
 
 
 _name = "系统统一热重载"

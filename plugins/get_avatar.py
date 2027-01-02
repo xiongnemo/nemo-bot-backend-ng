@@ -27,12 +27,12 @@ logger = logging.getLogger(__name__)
 _name = "用户头像缓存与读取"
 _command = ["头像", "avatar", "get_avatar", "查头像"]
 _require_space = True
-_man = """查询并读取群友或 Bot 自己的高清缓存头像（自动本地缓存 24h，支持昵称、@提及、QQ号、'我'、'bot'）。
+_man = """查询并读取群友或 Bot 自己的高清缓存头像（自动条件校验更新，支持昵称、@提及、QQ号、'我'、'bot'）。
 用法:
   头像 我             (查看自己的头像)
   头像 bot            (查看 Bot 自己的头像)
   头像 嘉欣           (按群昵称查找头像)
-  头像 @某人 刷新     (强制刷新对方最新头像)
+  头像 @某人 刷新     (强制跳过缓存立即重新拉取对方最新头像)
 """
 
 _tool_description = (
@@ -52,7 +52,7 @@ _parameters = {
         },
         "refresh": {
             "type": "boolean",
-            "description": "是否强制重新拉取最新头像（跳过 24h 本地缓存，例如用户说“我刚换了新头像”时设为 true）。默认 false。",
+            "description": "是否强制跳过本地缓存与 304 校验、立即重新下载最新头像（默认 60 秒后已会自动做 304 轻量校验；仅在用户明确说“刚换了头像立刻刷新”时设为 true）。默认 false。",
         },
         "send_photo": {
             "type": "boolean",
@@ -269,15 +269,18 @@ def bot_execute(message: Message, config: dict):
         message.reply(f"502: nemo: 获取「{display_name}」(ID: {uid}) 的头像失败: {e}")
         return
 
-    # Look up any existing Vision description by sha256 or file_url so Agent skips redundant vision calls
-    vision_tag = (
-        state_store.get("img_tags", "sha256", rec["sha256"])
-        or state_store.get("img_tags", "global", rec["file_url"])
-        or ""
-    )
+    # Look up Vision description strictly by content sha256 (never stale after an avatar change!)
+    vision_tag = state_store.get("img_tags", "sha256", rec["sha256"]) or ""
 
     cached_time = datetime.fromtimestamp(float(rec["fetched_at"])).strftime("%m-%d %H:%M")
-    status_lbl = "命中本地缓存" if rec.get("cache_hit") else "已拉取并缓存"
+    if rec.get("avatar_changed"):
+        status_lbl = "✨ 检测到新头像并已更新缓存"
+    elif rec.get("revalidated"):
+        status_lbl = "已校验未变更(304) · 命中本地缓存"
+    elif rec.get("cache_hit"):
+        status_lbl = "命中本地缓存"
+    else:
+        status_lbl = "已拉取并缓存"
 
     label_name = rec.get("user_name") or display_name or uid
     lines = [
@@ -300,6 +303,8 @@ def bot_execute(message: Message, config: dict):
         "width": rec["width"],
         "height": rec["height"],
         "cache_hit": rec.get("cache_hit", False),
+        "revalidated": rec.get("revalidated", False),
+        "avatar_changed": rec.get("avatar_changed", False),
         "vision_tag": vision_tag,
     }
 
