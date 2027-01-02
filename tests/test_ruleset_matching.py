@@ -42,6 +42,10 @@ class TestRulesetMatching(unittest.TestCase):
             ("改图 把背景换成雪山", "image_gen", "把背景换成雪山"),
             ("/汇率 JPY", "currencies", "JPY"),
             ("/画线 BTC 1h", "crypto_trend", "BTC 1h"),
+            ("爆仓图 BTC", "liq_heatmap", "BTC"),
+            ("清算图 MAGMA 3d", "liq_heatmap", "MAGMA 3d"),
+            ("coinglass ETH 24h", "liq_heatmap", "ETH 24h"),
+            ("/爆仓图 RITUAL", "liq_heatmap", "RITUAL"),
         ]
         for text, expected_plugin, expected_args in cases:
             m = self.ruleset.match(_msg(text))
@@ -77,6 +81,9 @@ class TestRulesetMatching(unittest.TestCase):
             "生图",
             "改图太慢了",
             "改图",
+            "爆仓图真好看",
+            "爆仓图",
+            "coinglass炸了",
             "银联卡好用吗",
             "银联",
             "天气真好啊",
