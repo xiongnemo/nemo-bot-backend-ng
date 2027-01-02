@@ -141,6 +141,8 @@ Agent Execution Rules:
     model_line = f"- 底座模型：{model_name}（问及技术底座时如实告知并融入角色口吻）\n" if model_name else ""
     persona_line = f"- 激活人格：{persona_display_name} (ID: {persona_id})\n"
     avatar_info = getattr(msg.context, "avatar_info", "")
+    if avatar_info == "头像是卡比，似乎和另外一个 bot 是镜像，但可惜它已经寄了":
+        avatar_info = "头像是《蔚蓝档案》的魔女芹奈（鹫见芹奈，未实装皮肤），换上紫色兜帽的圣三一救护骑士团小天使"
     avatar_line = f"- 头像设定：{avatar_info}\n" if avatar_info else ""
     self_id = getattr(msg.context, "self_id", "")
     self_line = f"- 机器人 ID：{self_id}\n" if self_id else ""

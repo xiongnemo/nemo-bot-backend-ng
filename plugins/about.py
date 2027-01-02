@@ -23,12 +23,14 @@ def bot_execute(message: Message, config: dict):
         
     # Read avatar info provided dynamically by the specific frontend
     avatar_info = getattr(message.context, "avatar_info", "").strip()
+    _legacy_qq_avatar = "头像是卡比，似乎和另外一个 bot 是镜像，但可惜它已经寄了"
+    _default_qq_avatar = "头像是《蔚蓝档案》的魔女芹奈（鹫见芹奈，未实装皮肤），换上紫色兜帽的圣三一救护骑士团小天使"
 
-    if not avatar_info:
+    if not avatar_info or (frontend != "telegram" and avatar_info == _legacy_qq_avatar):
         if frontend == "telegram":
             avatar_info = "头像是《明日方舟》的干员遥（紫野遥 🫧），温柔又勇敢的治愈系偶像少女"
         else:
-            avatar_info = "头像是卡比，似乎和另外一个 bot 是镜像，但可惜它已经寄了"
+            avatar_info = _default_qq_avatar
 
     footnote = """
 ==
