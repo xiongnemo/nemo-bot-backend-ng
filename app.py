@@ -126,6 +126,9 @@ def setup():
     from store.file_store import FileStore
     context.file_store = FileStore(db)
 
+    from core.avatar_cache import AvatarCache
+    context.avatar_cache = AvatarCache(state_store)
+
     from store.system_control import SystemControl
     system_control = SystemControl(state_store)
     context.system_control = system_control
@@ -533,6 +536,13 @@ def _handle_ingest(payload: dict):
             user_name=msg.user_name, text=msg.text, message_id=msg.message_id,
             ated=msg.ated, imgs=msg.imgs, raw_message=msg.raw_message, timestamp=msg.timestamp
         )
+
+        # Passive non-blocking user & bot avatar caching (O(1) fast-path within 24h TTL)
+        acache = getattr(context, "avatar_cache", None)
+        if acache is not None:
+            acache.maybe_cache_async(executor, msg.frontend, msg.user_id, msg.user_name)
+            if msg.self_id:
+                acache.maybe_cache_async(executor, msg.frontend, msg.self_id, "Bot")
 
         if msg.imgs:
             sys_ctrl = getattr(context, "system_control", None)

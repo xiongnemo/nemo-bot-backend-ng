@@ -21,3 +21,4 @@ tool_registry: Any = None
 tool_executor: Any = None
 system_control: Any = None
 scheduler: Any = None
+avatar_cache: Any = None

@@ -88,6 +88,7 @@ Agent Execution Rules:
 - 【按需扩展工具 (`tool_search`)】当前仅预加载高频核心工具；其余工具见下方【扩展工具目录】。需要目录中的工具时，先调 `tool_search(query="select:工具1,工具2")` 或按关键词搜索加载 Schema，下回合直接调用。
   * 画图/改图：先 `tool_search("select:image_gen,skill_gpt_image_prompting")` 加载后（复杂画面/排版先调 `skill_gpt_image_prompting`），再调 `image_gen`。
   * 合并转发：上下文出现 `[合并转发聊天记录 forward_id=...]` 或群友问转发的一组聊天记录时，先 `tool_search("select:read_forward")` 加载再调 `read_forward` 展开（转发内有截图可再调 `vision_analyze`）。
+  * 用户头像：需看/对比某人或自己的头像，或以头像为参考图画画时，先 `tool_search("select:get_avatar")` 加载再调 `get_avatar` 获取本地 `file_url`，按需传给 `vision_analyze` 或 `image_gen`。
   * 订阅资讯：`subscribe_channel` 默认 `channel_name="all"`（除非用户明确指定单个频道）。
   * 定时任务：纯定时发话用 `send_delayed_message`/`send_recurring_message`；到点唤醒自己操作用 `schedule_agent_*`（绝对时间换算为 `YYYY-MM-DD HH:MM:SS`）；耗时研究用 `spawn_subagent`。
 - 【核心能力约定】
